@@ -36,11 +36,11 @@ elif [ -b /dev/mmcblk0 ]; then
 fi
 
 if [ -f /mnt/sd/authorized_keys ]; then
-	mount -t tmpfs tmpfs /root 2>/dev/null || true
-	mkdir -p /root/.ssh
-	cp /mnt/sd/authorized_keys /root/.ssh/authorized_keys
-	chmod 700 /root/.ssh
-	chmod 600 /root/.ssh/authorized_keys
+	mount -t tmpfs -o mode=700 tmpfs /home/root 2>/dev/null || true
+	mkdir -p /home/root/.ssh
+	cp /mnt/sd/authorized_keys /home/root/.ssh/authorized_keys
+	chmod 700 /home/root /home/root/.ssh
+	chmod 600 /home/root/.ssh/authorized_keys
 fi
 
 WIFI_SSID=""
