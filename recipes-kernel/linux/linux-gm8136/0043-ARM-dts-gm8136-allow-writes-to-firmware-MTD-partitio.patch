@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Fri, 1 Jan 2027 20:40:00 +0100
+Subject: [PATCH 43/43] ARM: dts: gm8136: allow writes to firmware MTD partition
+
+Allow userspace firmware updates on the firmware partition (0x020000..0xfe0000)
+while keeping boot, param and config read-only.
+
+Upstream-Status: Inappropriate [board policy]
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ arch/arm/boot/dts/grainmedia/trivision-camera.dts | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/grainmedia/trivision-camera.dts b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+index 111111111..222222222 100644
+--- a/arch/arm/boot/dts/grainmedia/trivision-camera.dts
++++ b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+@@ -258,7 +258,6 @@ partition@0 {
+ 			partition@20000 {
+ 				label = "firmware";
+ 				reg = <0x20000 0xfc0000>;
+-				read-only;
+ 			};
+ 
+ 			partition@fe0000 {
+--
+2.47.0

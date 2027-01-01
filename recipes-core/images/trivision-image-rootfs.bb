@@ -9,6 +9,7 @@ PACKAGE_INSTALL = " \
     wpa-supplicant \
     wpa-supplicant-passphrase \
     trivision-camd \
+    mfw-flash \
     linux-firmware-mt7601u \
     wireless-regdb-static \
 "

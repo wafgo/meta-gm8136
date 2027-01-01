@@ -55,6 +55,7 @@ SRC_URI = " \
     file://0040-media-i2c-add-Sony-IMX222-IMX323-sensor-driver-and-G.patch \
     file://0041-media-platform-add-GM8136-ISP328-VCAP300-V4L2-camera.patch \
     file://0042-media-platform-add-GM8136-FTMCP280-V4L2-M2M-hardware.patch \
+    file://0043-ARM-dts-gm8136-allow-writes-to-firmware-MTD-partitio.patch \
 "
 SRC_URI[sha256sum] = "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6"
 

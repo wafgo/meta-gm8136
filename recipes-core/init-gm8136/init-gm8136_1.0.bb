@@ -10,10 +10,11 @@ SRC_URI = " \
 S = "${UNPACKDIR}"
 
 do_install() {
-    install -d ${D}${sysconfdir}
+    install -d ${D}${sysconfdir} ${D}/mnt/sd ${D}/root ${D}/tmp ${D}/run
     install -m 0755 ${S}/init ${D}/init
     install -m 0755 ${S}/udhcpc.script ${D}${sysconfdir}/udhcpc.script
+    ln -sf /tmp/resolv.conf ${D}${sysconfdir}/resolv.conf
 }
 
-FILES:${PN} = "/init ${sysconfdir}/udhcpc.script"
+FILES:${PN} = "/init /mnt/sd /root /tmp /run ${sysconfdir}/udhcpc.script ${sysconfdir}/resolv.conf"
 RDEPENDS:${PN} = "busybox"

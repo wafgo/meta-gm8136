@@ -18,9 +18,9 @@ case "$1" in
 			done
 		fi
 		if [ -n "$dns" ]; then
-			: > /etc/resolv.conf
+			: > /tmp/resolv.conf
 			for d in $dns; do
-				echo "nameserver $d" >> /etc/resolv.conf
+				echo "nameserver $d" >> /tmp/resolv.conf
 			done
 		fi
 		echo "dhcp: $interface -> $ip" > /dev/kmsg 2>/dev/null || true
