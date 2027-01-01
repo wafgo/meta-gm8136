@@ -10,7 +10,7 @@ PACKAGE_INSTALL = " \
     wpa-supplicant-passphrase \
     trivision-camd \
     linux-firmware-mt7601u \
-    wireless-regdb \
+    wireless-regdb-static \
 "
 
 IMAGE_FEATURES = ""

@@ -66,7 +66,19 @@ fi
 		i=$((i + 1))
 	done
 
-	if [ -x /usr/sbin/dropbear ]; then
+	if [ -x /usr/bin/trivision-camd ]; then
+		i=0
+		while [ $i -lt 3 ]; do
+			trivision-camd $CAM_ARGS >/tmp/camd.log 2>&1 && break
+			sleep 1
+			i=$((i + 1))
+		done
+	fi
+) &
+
+if [ -x /usr/sbin/dropbear ]; then
+	(
+		head -c 1 /dev/random >/dev/null 2>&1 || true
 		HOSTKEY=/etc/dropbear/dropbear_ed25519_host_key
 		if [ -d /mnt/sd ] && grep -q ' /mnt/sd ' /proc/mounts 2>/dev/null; then
 			HOSTKEY=/mnt/sd/.dropbear_ed25519_host_key
@@ -77,12 +89,8 @@ fi
 		else
 			dropbear -r "$HOSTKEY" -B -p 22
 		fi
-	fi
-
-	if [ -x /usr/bin/trivision-camd ]; then
-		trivision-camd $CAM_ARGS >/tmp/camd.log 2>&1
-	fi
-) &
+	) &
+fi
 
 echo "GM8136S ready"
 while true; do
