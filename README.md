@@ -21,8 +21,10 @@ chmod +x docker/build.sh
 Output images (`../yocto/build/tmp/deploy/images/trivision-gm8136/`):
 
 - `gm8136-zImage-dtb` — single-file kernel + bundled initramfs + DTB (TFTP boot)
-- `gm8136-zImage-dtb-flash` — standalone kernel + DTB without initramfs (for SPI-NOR flash)
-- `trivision-image-rootfs-trivision-gm8136.squashfs-xz` — compressed SquashFS rootfs (for SPI-NOR flash)
+- `gm8136-zImage-dtb-flash` — standalone kernel + DTB without initramfs
+- `trivision-image-rootfs-trivision-gm8136.squashfs-xz` — compressed SquashFS rootfs
+- `trivision-image-rootfs-trivision-gm8136.gm8136-mef` — MyBoot `MEF` flash container (SPI-NOR offset `0x020000`)
+- `trivision-image-rootfs-trivision-gm8136.gm8136-mfw` — `MFW` OTA container wrapping the `MEF` image
 
 ## Runtime configuration
 

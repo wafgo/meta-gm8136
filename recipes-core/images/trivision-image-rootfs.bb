@@ -18,7 +18,7 @@ IMAGE_LINGUAS = ""
 IMAGE_NAME_SUFFIX = ""
 PACKAGE_EXCLUDE = "kernel-image-*"
 
-IMAGE_FSTYPES = "squashfs-xz"
+IMAGE_FSTYPES = "squashfs-xz gm8136-mef gm8136-mfw"
 IMAGE_ROOTFS_SIZE = "16384"
 IMAGE_ROOTFS_EXTRA_SPACE = "0"
 
