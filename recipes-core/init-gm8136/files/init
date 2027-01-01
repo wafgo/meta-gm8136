@@ -57,31 +57,32 @@ if [ -n "$WIFI_SSID" ] && [ -d /sys/class/net/wlan0 ] && [ -x /usr/sbin/wpa_supp
 	udhcpc -i wlan0 -s /etc/udhcpc.script -t 8 -T 2 -b -q >/tmp/udhcpc-wlan.log 2>&1 &
 fi
 
-if [ -x /usr/sbin/dropbear ]; then
-	HOSTKEY=/etc/dropbear/dropbear_ed25519_host_key
-	if [ -d /mnt/sd ] && grep -q ' /mnt/sd ' /proc/mounts 2>/dev/null; then
-		HOSTKEY=/mnt/sd/.dropbear_ed25519_host_key
-	fi
-	[ -f "$HOSTKEY" ] || dropbearkey -t ed25519 -f "$HOSTKEY" >/dev/null 2>&1
-	if [ -f /root/.ssh/authorized_keys ]; then
-		dropbear -r "$HOSTKEY" -s -p 22
-	else
-		dropbear -r "$HOSTKEY" -B -p 22
-	fi
-fi
+(
+	i=0
+	while [ $i -lt 12 ]; do
+		ip=$(ip -4 addr show eth0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p')
+		[ -n "$ip" ] && break
+		sleep 1
+		i=$((i + 1))
+	done
 
-if [ -x /usr/bin/trivision-camd ]; then
-	(
-		i=0
-		while [ $i -lt 10 ]; do
-			ip=$(ip -4 addr show eth0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p')
-			[ -n "$ip" ] && break
-			sleep 1
-			i=$((i + 1))
-		done
+	if [ -x /usr/sbin/dropbear ]; then
+		HOSTKEY=/etc/dropbear/dropbear_ed25519_host_key
+		if [ -d /mnt/sd ] && grep -q ' /mnt/sd ' /proc/mounts 2>/dev/null; then
+			HOSTKEY=/mnt/sd/.dropbear_ed25519_host_key
+		fi
+		[ -f "$HOSTKEY" ] || dropbearkey -t ed25519 -f "$HOSTKEY" >/dev/null 2>&1
+		if [ -f /root/.ssh/authorized_keys ]; then
+			dropbear -r "$HOSTKEY" -s -p 22
+		else
+			dropbear -r "$HOSTKEY" -B -p 22
+		fi
+	fi
+
+	if [ -x /usr/bin/trivision-camd ]; then
 		trivision-camd $CAM_ARGS >/tmp/camd.log 2>&1
-	) &
-fi
+	fi
+) &
 
 echo "GM8136S ready"
 while true; do
