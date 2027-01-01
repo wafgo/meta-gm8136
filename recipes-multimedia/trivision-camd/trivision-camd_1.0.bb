@@ -22,10 +22,7 @@ SRC_URI = " \
 S = "${UNPACKDIR}"
 
 do_compile() {
-    ${CC} -march=armv5te -msoft-float -O3 -Wall -Wextra -Wno-unused-function \
-        -nostdlib -static -fno-builtin -fno-stack-protector -Wno-comment \
-        -o trivision-camd \
-        main.c jpeg_enc.c hw.c rec.c rtsp.c http_ndcp.c
+    oe_runmake
 }
 
 do_install() {
@@ -33,4 +30,4 @@ do_install() {
     install -m 0755 ${B}/trivision-camd ${D}${bindir}/trivision-camd
 }
 
-INSANE_SKIP:${PN} = "ldflags already-stripped"
+INSANE_SKIP:${PN} = "ldflags"
