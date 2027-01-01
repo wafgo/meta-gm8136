@@ -57,5 +57,7 @@ CONF_VERSION = "2"
 EOF
 
 bitbake trivision-image-cam
-ls -lh tmp/deploy/images/trivision-gm8136/gm8136-zImage-dtb
+ls -lh tmp/deploy/images/trivision-gm8136/gm8136-zImage-dtb \
+       tmp/deploy/images/trivision-gm8136/gm8136-zImage-dtb-flash \
+       tmp/deploy/images/trivision-gm8136/trivision-image-rootfs-trivision-gm8136*.squashfs-xz
 '

@@ -18,11 +18,11 @@ chmod +x docker/build.sh
 ./docker/build.sh
 ```
 
-Output image:
+Output images (`../yocto/build/tmp/deploy/images/trivision-gm8136/`):
 
-```
-../yocto/build/tmp/deploy/images/trivision-gm8136/gm8136-zImage-dtb
-```
+- `gm8136-zImage-dtb` — single-file kernel + bundled initramfs + DTB (TFTP boot)
+- `gm8136-zImage-dtb-flash` — standalone kernel + DTB without initramfs (for SPI-NOR flash)
+- `trivision-image-rootfs-trivision-gm8136.squashfs-xz` — compressed SquashFS rootfs (for SPI-NOR flash)
 
 ## Runtime configuration
 

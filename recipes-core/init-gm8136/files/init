@@ -83,11 +83,11 @@ if [ -x /usr/sbin/dropbear ]; then
 		if [ -d /mnt/sd ] && grep -q ' /mnt/sd ' /proc/mounts 2>/dev/null; then
 			HOSTKEY=/mnt/sd/.dropbear_ed25519_host_key
 		fi
-		[ -f "$HOSTKEY" ] || dropbearkey -t ed25519 -f "$HOSTKEY" >/dev/null 2>&1
+		[ -f "$HOSTKEY" ] || dropbearkey -t ed25519 -f "$HOSTKEY" >/tmp/dropbear.log 2>&1
 		if [ -f /root/.ssh/authorized_keys ]; then
-			dropbear -r "$HOSTKEY" -s -p 22
+			exec dropbear -F -E -r "$HOSTKEY" -s -p 22 >>/tmp/dropbear.log 2>&1
 		else
-			dropbear -r "$HOSTKEY" -B -p 22
+			exec dropbear -F -E -r "$HOSTKEY" -B -p 22 >>/tmp/dropbear.log 2>&1
 		fi
 	) &
 fi

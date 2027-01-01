@@ -65,18 +65,21 @@ INSANE_SKIP:${PN}-src += "buildpaths"
 
 do_deploy:append() {
     dtb="${B}/arch/arm/boot/dts/grainmedia/trivision-camera.dtb"
-    zimg="${B}/${KERNEL_OUTPUT_DIR}/zImage.initramfs"
-    if [ ! -f "$zimg" ]; then
-        zimg="${B}/${KERNEL_OUTPUT_DIR}/zImage"
+    zimg_plain="${B}/${KERNEL_OUTPUT_DIR}/zImage"
+    zimg_bundle="${B}/${KERNEL_OUTPUT_DIR}/zImage.initramfs"
+    if [ ! -f "$dtb" ]; then
+        bbfatal "Missing DTB ($dtb)"
     fi
-    if [ ! -f "$zimg" ] || [ ! -f "$dtb" ]; then
-        bbfatal "Missing zImage ($zimg) or DTB ($dtb)"
+    if [ -f "$zimg_bundle" ]; then
+        sz=$(stat -c%s "$zimg_bundle")
+        edh=$(${NM} "${B}/arch/arm/boot/compressed/vmlinux" | awk '$3=="_edata"{print $1}')
+        ed=$(printf "%d" "0x${edh}")
+        if [ "$sz" != "$ed" ]; then
+            bbfatal "zImage.initramfs size ($sz) != _edata ($ed)"
+        fi
+        cat "$zimg_bundle" "$dtb" > "${DEPLOYDIR}/gm8136-zImage-dtb"
     fi
-    sz=$(stat -c%s "$zimg")
-    edh=$(${NM} "${B}/arch/arm/boot/compressed/vmlinux" | awk '$3=="_edata"{print $1}')
-    ed=$(printf "%d" "0x${edh}")
-    if [ "$sz" != "$ed" ]; then
-        bbfatal "zImage size ($sz) != _edata ($ed)"
+    if [ -f "$zimg_plain" ]; then
+        cat "$zimg_plain" "$dtb" > "${DEPLOYDIR}/gm8136-zImage-dtb-flash"
     fi
-    cat "$zimg" "$dtb" > "${DEPLOYDIR}/gm8136-zImage-dtb"
 }
