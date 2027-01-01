@@ -78,7 +78,7 @@ fi
 
 if [ -x /usr/sbin/dropbear ]; then
 	(
-		head -c 1 /dev/random >/dev/null 2>&1 || true
+		dd if=/dev/random bs=1 count=1 of=/dev/null 2>/dev/null || true
 		HOSTKEY=/etc/dropbear/dropbear_ed25519_host_key
 		if [ -d /mnt/sd ] && grep -q ' /mnt/sd ' /proc/mounts 2>/dev/null; then
 			HOSTKEY=/mnt/sd/.dropbear_ed25519_host_key
