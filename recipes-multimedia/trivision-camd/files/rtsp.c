@@ -282,7 +282,8 @@ static void handle_rtsp_req(struct rtsp_server *srv, int idx, const char *req)
 			sb_puts(&s, "a=rtpmap:97 H264/90000\r\n");
 			sb_puts(&s, "a=framesize:97 ");
 			sb_putu(&s, hw->cfg->width); sb_putc(&s, '-'); sb_putu(&s, hw->cfg->height);
-			sb_puts(&s, "\r\na=fmtp:97 profile-level-id=42C01E;packetization-mode=1\r\n");
+			sb_puts(&s, "\r\na=fmtp:97 profile-level-id=42C01E;packetization-mode=1;"
+				    "sprop-parameter-sets=Z0LAHtoDAN5A,aM48gA==\r\n");
 			sb_puts(&s, "a=control:trackID=0\r\n");
 		} else {
 			sb_puts(&s, "m=video 0 RTP/AVP 26\r\n");
