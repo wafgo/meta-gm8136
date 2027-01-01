@@ -1,0 +1,89 @@
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /tmp /run /mnt/sd /etc/dropbear /root/.ssh
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+mount -t tmpfs tmpfs /run 2>/dev/null || true
+
+mdev -s 2>/dev/null || true
+hostname trivision-cam
+
+[ -c /dev/rtc0 ] && hwclock -s -u 2>/dev/null || true
+
+ip link set lo up 2>/dev/null || true
+if [ -d /sys/class/net/eth0 ]; then
+	ip link set eth0 up 2>/dev/null || true
+	(
+		i=0
+		while [ $i -lt 10 ]; do
+			[ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ] && break
+			sleep 1
+			i=$((i + 1))
+		done
+		udhcpc -i eth0 -s /etc/udhcpc.script -t 8 -T 2 -b -q >/tmp/udhcpc.log 2>&1
+	) &
+fi
+
+# Mount SD card if present and load optional /mnt/sd/cam.conf
+if [ -b /dev/mmcblk0p1 ]; then
+	mount -t vfat -o rw /dev/mmcblk0p1 /mnt/sd 2>/dev/null || true
+elif [ -b /dev/mmcblk0 ]; then
+	mount -t vfat -o rw /dev/mmcblk0 /mnt/sd 2>/dev/null || true
+fi
+
+if [ -f /mnt/sd/authorized_keys ]; then
+	cp /mnt/sd/authorized_keys /root/.ssh/authorized_keys
+	chmod 700 /root/.ssh
+	chmod 600 /root/.ssh/authorized_keys
+fi
+
+WIFI_SSID=""
+WIFI_PSK=""
+CAM_ARGS="-f 15 -q 60"
+[ -f /mnt/sd/cam.conf ] && . /mnt/sd/cam.conf
+
+if [ -n "$WIFI_SSID" ] && [ -d /sys/class/net/wlan0 ] && [ -x /usr/sbin/wpa_supplicant ]; then
+	ip link set wlan0 up 2>/dev/null || true
+	if [ -n "$WIFI_PSK" ]; then
+		wpa_passphrase "$WIFI_SSID" "$WIFI_PSK" > /tmp/wpa.conf 2>/dev/null
+	else
+		printf 'network={\n\tssid="%s"\n\tkey_mgmt=NONE\n}\n' "$WIFI_SSID" > /tmp/wpa.conf
+	fi
+	wpa_supplicant -B -i wlan0 -c /tmp/wpa.conf >/tmp/wpa.log 2>&1
+	udhcpc -i wlan0 -s /etc/udhcpc.script -t 8 -T 2 -b -q >/tmp/udhcpc-wlan.log 2>&1 &
+fi
+
+if [ -x /usr/sbin/dropbear ]; then
+	HOSTKEY=/etc/dropbear/dropbear_ed25519_host_key
+	if [ -d /mnt/sd ] && grep -q ' /mnt/sd ' /proc/mounts 2>/dev/null; then
+		HOSTKEY=/mnt/sd/.dropbear_ed25519_host_key
+	fi
+	[ -f "$HOSTKEY" ] || dropbearkey -t ed25519 -f "$HOSTKEY" >/dev/null 2>&1
+	if [ -f /root/.ssh/authorized_keys ]; then
+		dropbear -r "$HOSTKEY" -s -p 22
+	else
+		dropbear -r "$HOSTKEY" -B -p 22
+	fi
+fi
+
+if [ -x /usr/bin/trivision-camd ]; then
+	(
+		i=0
+		while [ $i -lt 10 ]; do
+			ip=$(ip -4 addr show eth0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p')
+			[ -n "$ip" ] && break
+			sleep 1
+			i=$((i + 1))
+		done
+		trivision-camd $CAM_ARGS >/tmp/camd.log 2>&1
+	) &
+fi
+
+echo "GM8136S ready"
+while true; do
+	setsid cttyhack /bin/sh </dev/ttyS0 >/dev/ttyS0 2>&1 || /bin/sh
+done

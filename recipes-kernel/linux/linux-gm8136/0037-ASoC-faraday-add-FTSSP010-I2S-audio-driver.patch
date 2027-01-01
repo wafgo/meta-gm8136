@@ -1,0 +1,673 @@
+From c2789da72939b8d304614576d6aba40819e8a604 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Fri, 1 Jan 2027 14:20:22 +0100
+Subject: [PATCH 37/42] ASoC: faraday: add FTSSP010 I2S audio driver
+
+Add an ASoC CPU DAI and interrupt-driven PIO PCM driver for the Faraday
+FTSSP010 controller in I2S mode.  Tested full-duplex at 16 kHz on the
+TriVision camera (GM8136S) with the internal ADDA308 codec.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ MAINTAINERS                      |   4 +
+ sound/soc/Kconfig                |   1 +
+ sound/soc/Makefile               |   1 +
+ sound/soc/faraday/Kconfig        |  12 +
+ sound/soc/faraday/Makefile       |   3 +
+ sound/soc/faraday/ftssp010-i2s.c | 571 +++++++++++++++++++++++++++++++
+ 6 files changed, 592 insertions(+)
+ create mode 100644 sound/soc/faraday/Kconfig
+ create mode 100644 sound/soc/faraday/Makefile
+ create mode 100644 sound/soc/faraday/ftssp010-i2s.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 57a43aff8..4895a0f0f 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -11544,6 +11544,8 @@ F:	Documentation/devicetree/bindings/mmc/faraday,ftsdc021.yaml
+ F:	Documentation/devicetree/bindings/phy/grainmedia,gm8136-usb-phy.yaml
+ F:	Documentation/devicetree/bindings/pinctrl/grainmedia,gm8136-pinctrl.yaml
+ F:	Documentation/devicetree/bindings/rtc/faraday,ftrtc011.yaml
++F:	Documentation/devicetree/bindings/sound/faraday,ftssp010-i2s.yaml
++F:	Documentation/devicetree/bindings/sound/grainmedia,gm8136-adda308.yaml
+ F:	Documentation/devicetree/bindings/spi/faraday,ftspi020.yaml
+ F:	arch/arm/boot/dts/grainmedia/
+ F:	arch/arm/mach-grainmedia/
+@@ -11558,6 +11560,8 @@ F:	drivers/rtc/rtc-ftrtc011.c
+ F:	drivers/spi/spi-ftspi020.c
+ F:	include/dt-bindings/clock/grainmedia,gm8136-pmu.h
+ F:	include/dt-bindings/reset/grainmedia,gm8136-pmu.h
++F:	sound/soc/codecs/gm8136-adda308.c
++F:	sound/soc/faraday/
+ 
+ GRETH 10/100/1G Ethernet MAC device driver
+ M:	Andreas Larsson <andreas@gaisler.com>
+diff --git a/sound/soc/Kconfig b/sound/soc/Kconfig
+index edfdcbf73..5bfc403c3 100644
+--- a/sound/soc/Kconfig
++++ b/sound/soc/Kconfig
+@@ -110,6 +110,7 @@ source "sound/soc/au1x/Kconfig"
+ source "sound/soc/bcm/Kconfig"
+ source "sound/soc/cirrus/Kconfig"
+ source "sound/soc/dwc/Kconfig"
++source "sound/soc/faraday/Kconfig"
+ source "sound/soc/fsl/Kconfig"
+ source "sound/soc/google/Kconfig"
+ source "sound/soc/hisilicon/Kconfig"
+diff --git a/sound/soc/Makefile b/sound/soc/Makefile
+index 21d840676..0cd5a4b82 100644
+--- a/sound/soc/Makefile
++++ b/sound/soc/Makefile
+@@ -52,6 +52,7 @@ obj-$(CONFIG_SND_SOC)	+= au1x/
+ obj-$(CONFIG_SND_SOC)	+= bcm/
+ obj-$(CONFIG_SND_SOC)	+= cirrus/
+ obj-$(CONFIG_SND_SOC)	+= dwc/
++obj-$(CONFIG_SND_SOC)	+= faraday/
+ obj-$(CONFIG_SND_SOC)	+= fsl/
+ obj-$(CONFIG_SND_SOC)	+= google/
+ obj-$(CONFIG_SND_SOC)	+= hisilicon/
+diff --git a/sound/soc/faraday/Kconfig b/sound/soc/faraday/Kconfig
+new file mode 100644
+index 000000000..6923ab82e
+--- /dev/null
++++ b/sound/soc/faraday/Kconfig
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config SND_SOC_FARADAY_FTSSP010
++	tristate "Faraday FTSSP010 I2S audio controller"
++	depends on ARCH_GM8136 || COMPILE_TEST
++	depends on HAS_IOMEM
++	help
++	  Say yes here to support the Faraday FTSSP010 Synchronous Serial
++	  Port in I2S mode, as used on Grain Media GM8136 SoCs.  The driver
++	  provides an ASoC CPU DAI and interrupt-driven PIO PCM interface.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called snd-soc-ftssp010-i2s.
+diff --git a/sound/soc/faraday/Makefile b/sound/soc/faraday/Makefile
+new file mode 100644
+index 000000000..4216c9f2e
+--- /dev/null
++++ b/sound/soc/faraday/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++snd-soc-ftssp010-i2s-y := ftssp010-i2s.o
++obj-$(CONFIG_SND_SOC_FARADAY_FTSSP010) += snd-soc-ftssp010-i2s.o
+diff --git a/sound/soc/faraday/ftssp010-i2s.c b/sound/soc/faraday/ftssp010-i2s.c
+new file mode 100644
+index 000000000..ad005ef26
+--- /dev/null
++++ b/sound/soc/faraday/ftssp010-i2s.c
+@@ -0,0 +1,571 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Faraday FTSSP010 I2S audio driver (CPU DAI and interrupt-driven PIO PCM).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++#include <sound/core.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++#define FTSSP010_CR0			0x00
++#define FTSSP010_CR1			0x04
++#define FTSSP010_CR2			0x08
++#define FTSSP010_STATUS			0x0c
++#define FTSSP010_INT_CR			0x10
++#define FTSSP010_INT_STATUS		0x14
++#define FTSSP010_DATA			0x18
++
++#define FTSSP010_CR0_FMT_I2S		(0x3 << 12)
++#define FTSSP010_CR0_FSDIST(x)		(((x) & 0x3) << 8)
++#define FTSSP010_CR0_FSPO_LOW		BIT(5)
++#define FTSSP010_CR0_OPM_SLMO		0x0
++#define FTSSP010_CR0_OPM_SLST		0x4
++#define FTSSP010_CR0_OPM_MSMO		0x8
++#define FTSSP010_CR0_OPM_MSST		0xc
++#define FTSSP010_CR0_OPM_MASK		GENMASK(3, 0)
++
++#define FTSSP010_CR1_PDL(x)		(((x) & 0xff) << 24)
++#define FTSSP010_CR1_SDL(x)		((((x) - 1) & 0x7f) << 16)
++#define FTSSP010_CR1_SCLKDIV(x)		((x) & 0xffff)
++
++#define FTSSP010_CR2_TXEN		BIT(8)
++#define FTSSP010_CR2_RXEN		BIT(7)
++#define FTSSP010_CR2_RESET		BIT(6)
++#define FTSSP010_CR2_TXFCLR		BIT(3)
++#define FTSSP010_CR2_RXFCLR		BIT(2)
++#define FTSSP010_CR2_TXDOE		BIT(1)
++#define FTSSP010_CR2_SSPEN		BIT(0)
++
++#define FTSSP010_STATUS_TFVE_MASK	GENMASK(17, 12)
++#define FTSSP010_STATUS_RFVE_MASK	GENMASK(9, 4)
++#define FTSSP010_STATUS_TFNF		BIT(1)
++
++#define FTSSP010_INT_CR_TFTHOD(x)	(((x) & 0x1f) << 12)
++#define FTSSP010_INT_CR_TFTHOD_MASK	GENMASK(16, 12)
++#define FTSSP010_INT_CR_RFTHOD(x)	(((x) & 0x1f) << 7)
++#define FTSSP010_INT_CR_RFTHOD_MASK	GENMASK(11, 7)
++#define FTSSP010_INT_CR_TFIEN		BIT(3)
++#define FTSSP010_INT_CR_RFIEN		BIT(2)
++#define FTSSP010_INT_CR_TFURIEN		BIT(1)
++#define FTSSP010_INT_CR_RFORIEN		BIT(0)
++
++#define FTSSP010_INT_STATUS_TFTHI	BIT(3)
++#define FTSSP010_INT_STATUS_RFTHI	BIT(2)
++#define FTSSP010_INT_STATUS_TFURI	BIT(1)
++#define FTSSP010_INT_STATUS_RFORI	BIT(0)
++
++#define FTSSP010_FIFO_DEPTH		16
++#define FTSSP010_FIFO_THRES		8
++#define FTSSP010_PCM_BUF_BYTES		(64 * 1024)
++
++#define FTSSP010_RATES	(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | \
++			 SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 | \
++			 SNDRV_PCM_RATE_48000)
++
++struct ftssp010_stream {
++	struct snd_pcm_substream *substream;
++	unsigned int pos;
++	unsigned int period_pos;
++	bool running;
++};
++
++struct ftssp010_i2s {
++	struct device *dev;
++	void __iomem *base;
++	struct clk *clk;
++	spinlock_t lock; /* protects stream state and CR2/INT_CR registers */
++	bool master;
++	struct ftssp010_stream tx;
++	struct ftssp010_stream rx;
++};
++
++static const struct snd_pcm_hardware ftssp010_pcm_hw = {
++	.info = SNDRV_PCM_INFO_INTERLEAVED |
++		SNDRV_PCM_INFO_BLOCK_TRANSFER |
++		SNDRV_PCM_INFO_MMAP |
++		SNDRV_PCM_INFO_MMAP_VALID,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = FTSSP010_RATES,
++	.rate_min = 8000,
++	.rate_max = 48000,
++	.channels_min = 1,
++	.channels_max = 2,
++	.buffer_bytes_max = FTSSP010_PCM_BUF_BYTES,
++	.period_bytes_min = 256,
++	.period_bytes_max = 16 * 1024,
++	.periods_min = 2,
++	.periods_max = 64,
++};
++
++static bool ftssp010_tx_fill(struct ftssp010_i2s *ssp)
++{
++	struct ftssp010_stream *st = &ssp->tx;
++	struct snd_pcm_runtime *rt;
++	unsigned int buf_bytes, period_bytes;
++	bool elapsed = false;
++	const u16 *buf;
++
++	if (!st->running || !st->substream || !st->substream->runtime)
++		return false;
++
++	rt = st->substream->runtime;
++	buf = (const u16 *)rt->dma_area;
++	buf_bytes = snd_pcm_lib_buffer_bytes(st->substream);
++	period_bytes = snd_pcm_lib_period_bytes(st->substream);
++
++	while (readl(ssp->base + FTSSP010_STATUS) & FTSSP010_STATUS_TFNF) {
++		writel(buf[st->pos >> 1], ssp->base + FTSSP010_DATA);
++		st->pos += sizeof(u16);
++		if (st->pos >= buf_bytes)
++			st->pos = 0;
++		st->period_pos += sizeof(u16);
++		if (st->period_pos >= period_bytes) {
++			st->period_pos -= period_bytes;
++			elapsed = true;
++		}
++	}
++
++	return elapsed;
++}
++
++static bool ftssp010_rx_drain(struct ftssp010_i2s *ssp)
++{
++	struct ftssp010_stream *st = &ssp->rx;
++	struct snd_pcm_runtime *rt;
++	unsigned int buf_bytes, period_bytes;
++	bool elapsed = false;
++	u16 *buf;
++
++	if (!st->running || !st->substream || !st->substream->runtime)
++		return false;
++
++	rt = st->substream->runtime;
++	buf = (u16 *)rt->dma_area;
++	buf_bytes = snd_pcm_lib_buffer_bytes(st->substream);
++	period_bytes = snd_pcm_lib_period_bytes(st->substream);
++
++	while (FIELD_GET(FTSSP010_STATUS_RFVE_MASK,
++			 readl(ssp->base + FTSSP010_STATUS))) {
++		buf[st->pos >> 1] = readl(ssp->base + FTSSP010_DATA) & 0xffff;
++		st->pos += sizeof(u16);
++		if (st->pos >= buf_bytes)
++			st->pos = 0;
++		st->period_pos += sizeof(u16);
++		if (st->period_pos >= period_bytes) {
++			st->period_pos -= period_bytes;
++			elapsed = true;
++		}
++	}
++
++	return elapsed;
++}
++
++static irqreturn_t ftssp010_irq(int irq, void *dev_id)
++{
++	struct ftssp010_i2s *ssp = dev_id;
++	struct snd_pcm_substream *tx_sub = NULL, *rx_sub = NULL;
++	bool tx_elapsed = false, rx_elapsed = false;
++	unsigned long flags;
++	u32 status;
++
++	spin_lock_irqsave(&ssp->lock, flags);
++	status = readl(ssp->base + FTSSP010_INT_STATUS);
++	if (!status) {
++		spin_unlock_irqrestore(&ssp->lock, flags);
++		return IRQ_NONE;
++	}
++
++	if (status & (FTSSP010_INT_STATUS_TFTHI | FTSSP010_INT_STATUS_TFURI)) {
++		tx_elapsed = ftssp010_tx_fill(ssp);
++		if (tx_elapsed)
++			tx_sub = ssp->tx.substream;
++	}
++
++	if (status & (FTSSP010_INT_STATUS_RFTHI | FTSSP010_INT_STATUS_RFORI)) {
++		rx_elapsed = ftssp010_rx_drain(ssp);
++		if (rx_elapsed)
++			rx_sub = ssp->rx.substream;
++	}
++	spin_unlock_irqrestore(&ssp->lock, flags);
++
++	if (tx_sub)
++		snd_pcm_period_elapsed(tx_sub);
++	if (rx_sub)
++		snd_pcm_period_elapsed(rx_sub);
++
++	return IRQ_HANDLED;
++}
++
++static int ftssp010_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
++{
++	struct ftssp010_i2s *ssp = snd_soc_dai_get_drvdata(dai);
++
++	if ((fmt & SND_SOC_DAIFMT_FORMAT_MASK) != SND_SOC_DAIFMT_I2S)
++		return -EINVAL;
++
++	if ((fmt & SND_SOC_DAIFMT_INV_MASK) != SND_SOC_DAIFMT_NB_NF)
++		return -EINVAL;
++
++	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
++	case SND_SOC_DAIFMT_CBC_CFC:
++		ssp->master = false;
++		break;
++	case SND_SOC_DAIFMT_CBP_CFP:
++		ssp->master = true;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int ftssp010_hw_params(struct snd_pcm_substream *substream,
++			      struct snd_pcm_hw_params *params,
++			      struct snd_soc_dai *dai)
++{
++	struct ftssp010_i2s *ssp = snd_soc_dai_get_drvdata(dai);
++	unsigned int rate = params_rate(params);
++	unsigned int channels = params_channels(params);
++	unsigned int sdl = 16;
++	unsigned int pdl, div = 0;
++	u32 cr0, cr1;
++
++	if (params_width(params) != 16)
++		return -EINVAL;
++
++	cr0 = FTSSP010_CR0_FMT_I2S | FTSSP010_CR0_FSDIST(1) |
++	      FTSSP010_CR0_FSPO_LOW;
++	if (ssp->master)
++		cr0 |= (channels == 1) ? FTSSP010_CR0_OPM_MSMO :
++					 FTSSP010_CR0_OPM_MSST;
++	else
++		cr0 |= (channels == 1) ? FTSSP010_CR0_OPM_SLMO :
++					 FTSSP010_CR0_OPM_SLST;
++
++	/*
++	 * With the GM8136 ADDA308 as master at 24 MHz MCLK, each half-frame
++	 * carries 25 BCLK cycles at 8/16/32/48 kHz and 34 cycles at 44.1 kHz.
++	 */
++	if (ssp->master) {
++		unsigned long mclk = clk_get_rate(ssp->clk);
++		unsigned int bclk = rate * 32;
++
++		if (!mclk || mclk < bclk * 2)
++			return -EINVAL;
++		div = DIV_ROUND_CLOSEST(mclk, 2 * bclk) - 1;
++		pdl = 0;
++	} else {
++		pdl = (rate == 44100) ? 18 : 9;
++	}
++
++	cr1 = FTSSP010_CR1_PDL(pdl) | FTSSP010_CR1_SDL(sdl) |
++	      FTSSP010_CR1_SCLKDIV(div);
++
++	writel(cr0, ssp->base + FTSSP010_CR0);
++	writel(cr1, ssp->base + FTSSP010_CR1);
++
++	return 0;
++}
++
++static void ftssp010_start_tx(struct ftssp010_i2s *ssp)
++{
++	u32 cr2, int_cr;
++
++	cr2 = readl(ssp->base + FTSSP010_CR2);
++	cr2 &= ~FTSSP010_CR2_TXEN;
++	writel(cr2 | FTSSP010_CR2_TXFCLR, ssp->base + FTSSP010_CR2);
++
++	ssp->tx.running = true;
++	ftssp010_tx_fill(ssp);
++	readl(ssp->base + FTSSP010_INT_STATUS);
++
++	int_cr = readl(ssp->base + FTSSP010_INT_CR);
++	int_cr &= ~FTSSP010_INT_CR_TFTHOD_MASK;
++	int_cr |= FTSSP010_INT_CR_TFTHOD(FTSSP010_FIFO_THRES) |
++		  FTSSP010_INT_CR_TFIEN | FTSSP010_INT_CR_TFURIEN;
++	writel(int_cr, ssp->base + FTSSP010_INT_CR);
++
++	cr2 = readl(ssp->base + FTSSP010_CR2);
++	cr2 |= FTSSP010_CR2_SSPEN | FTSSP010_CR2_TXDOE | FTSSP010_CR2_TXEN;
++	writel(cr2, ssp->base + FTSSP010_CR2);
++}
++
++static void ftssp010_stop_tx(struct ftssp010_i2s *ssp)
++{
++	u32 cr2, int_cr;
++
++	ssp->tx.running = false;
++
++	int_cr = readl(ssp->base + FTSSP010_INT_CR);
++	int_cr &= ~(FTSSP010_INT_CR_TFIEN | FTSSP010_INT_CR_TFURIEN |
++		    FTSSP010_INT_CR_TFTHOD_MASK);
++	writel(int_cr, ssp->base + FTSSP010_INT_CR);
++
++	cr2 = readl(ssp->base + FTSSP010_CR2);
++	cr2 &= ~(FTSSP010_CR2_TXEN | FTSSP010_CR2_TXDOE);
++	if (!ssp->rx.running)
++		cr2 &= ~FTSSP010_CR2_SSPEN;
++	writel(cr2, ssp->base + FTSSP010_CR2);
++}
++
++static void ftssp010_start_rx(struct ftssp010_i2s *ssp)
++{
++	u32 cr2, int_cr;
++
++	cr2 = readl(ssp->base + FTSSP010_CR2);
++	cr2 &= ~FTSSP010_CR2_RXEN;
++	writel(cr2 | FTSSP010_CR2_RXFCLR, ssp->base + FTSSP010_CR2);
++	readl(ssp->base + FTSSP010_INT_STATUS);
++
++	ssp->rx.running = true;
++
++	int_cr = readl(ssp->base + FTSSP010_INT_CR);
++	int_cr &= ~FTSSP010_INT_CR_RFTHOD_MASK;
++	int_cr |= FTSSP010_INT_CR_RFTHOD(FTSSP010_FIFO_THRES) |
++		  FTSSP010_INT_CR_RFIEN | FTSSP010_INT_CR_RFORIEN;
++	writel(int_cr, ssp->base + FTSSP010_INT_CR);
++
++	cr2 = readl(ssp->base + FTSSP010_CR2);
++	cr2 |= FTSSP010_CR2_SSPEN | FTSSP010_CR2_RXEN;
++	writel(cr2, ssp->base + FTSSP010_CR2);
++}
++
++static void ftssp010_stop_rx(struct ftssp010_i2s *ssp)
++{
++	u32 cr2, int_cr;
++
++	ssp->rx.running = false;
++
++	int_cr = readl(ssp->base + FTSSP010_INT_CR);
++	int_cr &= ~(FTSSP010_INT_CR_RFIEN | FTSSP010_INT_CR_RFORIEN |
++		    FTSSP010_INT_CR_RFTHOD_MASK);
++	writel(int_cr, ssp->base + FTSSP010_INT_CR);
++
++	cr2 = readl(ssp->base + FTSSP010_CR2);
++	cr2 &= ~FTSSP010_CR2_RXEN;
++	if (!ssp->tx.running)
++		cr2 &= ~FTSSP010_CR2_SSPEN;
++	writel(cr2, ssp->base + FTSSP010_CR2);
++}
++
++static int ftssp010_pcm_open(struct snd_soc_component *comp,
++			     struct snd_pcm_substream *substream)
++{
++	struct ftssp010_i2s *ssp = snd_soc_component_get_drvdata(comp);
++	unsigned long flags;
++
++	snd_soc_set_runtime_hwparams(substream, &ftssp010_pcm_hw);
++
++	spin_lock_irqsave(&ssp->lock, flags);
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		ssp->tx.substream = substream;
++	else
++		ssp->rx.substream = substream;
++	spin_unlock_irqrestore(&ssp->lock, flags);
++
++	return 0;
++}
++
++static int ftssp010_pcm_close(struct snd_soc_component *comp,
++			      struct snd_pcm_substream *substream)
++{
++	struct ftssp010_i2s *ssp = snd_soc_component_get_drvdata(comp);
++	unsigned long flags;
++
++	spin_lock_irqsave(&ssp->lock, flags);
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		ssp->tx.running = false;
++		ssp->tx.substream = NULL;
++	} else {
++		ssp->rx.running = false;
++		ssp->rx.substream = NULL;
++	}
++	spin_unlock_irqrestore(&ssp->lock, flags);
++
++	return 0;
++}
++
++static int ftssp010_pcm_prepare(struct snd_soc_component *comp,
++				struct snd_pcm_substream *substream)
++{
++	struct ftssp010_i2s *ssp = snd_soc_component_get_drvdata(comp);
++	struct ftssp010_stream *st =
++		(substream->stream == SNDRV_PCM_STREAM_PLAYBACK) ?
++		&ssp->tx : &ssp->rx;
++	unsigned long flags;
++
++	spin_lock_irqsave(&ssp->lock, flags);
++	st->pos = 0;
++	st->period_pos = 0;
++	spin_unlock_irqrestore(&ssp->lock, flags);
++
++	return 0;
++}
++
++static int ftssp010_pcm_trigger(struct snd_soc_component *comp,
++				struct snd_pcm_substream *substream, int cmd)
++{
++	struct ftssp010_i2s *ssp = snd_soc_component_get_drvdata(comp);
++	bool playback = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&ssp->lock, flags);
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		if (playback)
++			ftssp010_start_tx(ssp);
++		else
++			ftssp010_start_rx(ssp);
++		break;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		if (playback)
++			ftssp010_stop_tx(ssp);
++		else
++			ftssp010_stop_rx(ssp);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++	spin_unlock_irqrestore(&ssp->lock, flags);
++
++	return ret;
++}
++
++static snd_pcm_uframes_t ftssp010_pcm_pointer(struct snd_soc_component *comp,
++					      struct snd_pcm_substream *substream)
++{
++	struct ftssp010_i2s *ssp = snd_soc_component_get_drvdata(comp);
++	struct ftssp010_stream *st =
++		(substream->stream == SNDRV_PCM_STREAM_PLAYBACK) ?
++		&ssp->tx : &ssp->rx;
++	unsigned long flags;
++	unsigned int pos;
++
++	spin_lock_irqsave(&ssp->lock, flags);
++	pos = st->pos;
++	spin_unlock_irqrestore(&ssp->lock, flags);
++
++	return bytes_to_frames(substream->runtime, pos);
++}
++
++static int ftssp010_pcm_new(struct snd_soc_component *comp,
++			    struct snd_soc_pcm_runtime *rtd)
++{
++	snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_CONTINUOUS,
++				       NULL, FTSSP010_PCM_BUF_BYTES,
++				       FTSSP010_PCM_BUF_BYTES);
++	return 0;
++}
++
++static const struct snd_soc_dai_ops ftssp010_dai_ops = {
++	.set_fmt = ftssp010_set_fmt,
++	.hw_params = ftssp010_hw_params,
++};
++
++static struct snd_soc_dai_driver ftssp010_dai = {
++	.name = "ftssp010-i2s",
++	.playback = {
++		.stream_name = "Playback",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = FTSSP010_RATES,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++	.capture = {
++		.stream_name = "Capture",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = FTSSP010_RATES,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++	.ops = &ftssp010_dai_ops,
++	.symmetric_rate = 1,
++	.symmetric_channels = 1,
++};
++
++static const struct snd_soc_component_driver ftssp010_component = {
++	.name = "ftssp010-i2s",
++	.open = ftssp010_pcm_open,
++	.close = ftssp010_pcm_close,
++	.prepare = ftssp010_pcm_prepare,
++	.trigger = ftssp010_pcm_trigger,
++	.pointer = ftssp010_pcm_pointer,
++	.pcm_new = ftssp010_pcm_new,
++};
++
++static int ftssp010_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ftssp010_i2s *ssp;
++	int irq, ret;
++
++	ssp = devm_kzalloc(dev, sizeof(*ssp), GFP_KERNEL);
++	if (!ssp)
++		return -ENOMEM;
++
++	ssp->dev = dev;
++	spin_lock_init(&ssp->lock);
++
++	ssp->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(ssp->base))
++		return PTR_ERR(ssp->base);
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	ssp->clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(ssp->clk))
++		return dev_err_probe(dev, PTR_ERR(ssp->clk),
++				     "failed to get clock\n");
++
++	writel(0, ssp->base + FTSSP010_INT_CR);
++	writel(FTSSP010_CR2_RESET, ssp->base + FTSSP010_CR2);
++	writel(FTSSP010_CR2_TXFCLR | FTSSP010_CR2_RXFCLR,
++	       ssp->base + FTSSP010_CR2);
++	readl(ssp->base + FTSSP010_INT_STATUS);
++
++	ret = devm_request_irq(dev, irq, ftssp010_irq, 0, dev_name(dev), ssp);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request IRQ\n");
++
++	platform_set_drvdata(pdev, ssp);
++
++	return devm_snd_soc_register_component(dev, &ftssp010_component,
++					       &ftssp010_dai, 1);
++}
++
++static const struct of_device_id ftssp010_of_match[] = {
++	{ .compatible = "faraday,ftssp010-i2s" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ftssp010_of_match);
++
++static struct platform_driver ftssp010_driver = {
++	.driver = {
++		.name = "ftssp010-i2s",
++		.of_match_table = ftssp010_of_match,
++	},
++	.probe = ftssp010_probe,
++};
++module_platform_driver(ftssp010_driver);
++
++MODULE_AUTHOR("Wadim Mueller <wafgo01@gmail.com>");
++MODULE_DESCRIPTION("Faraday FTSSP010 I2S audio driver");
++MODULE_LICENSE("GPL");

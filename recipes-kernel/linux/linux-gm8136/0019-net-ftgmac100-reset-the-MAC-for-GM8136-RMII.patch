@@ -1,0 +1,33 @@
+From a439adb4a3e8aafb8f88161185b6cfa2a0d6f8bf Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:43:45 +0100
+Subject: [PATCH 19/42] net: ftgmac100: reset the MAC for GM8136 RMII
+
+The GM8136 needs the PMU MAC reset to clear the MAC status before RMII
+operation.  The existing Aspeed reset is unchanged; the reset pulse is
+also done when a reset is present.
+
+Tested on a TriVision camera with the IP101G PHY.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ drivers/net/ethernet/faraday/ftgmac100.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/faraday/ftgmac100.c b/drivers/net/ethernet/faraday/ftgmac100.c
+index 661919f81..1a75d85f0 100644
+--- a/drivers/net/ethernet/faraday/ftgmac100.c
++++ b/drivers/net/ethernet/faraday/ftgmac100.c
+@@ -164,8 +164,9 @@ static int ftgmac100_reset_and_config_mac(struct ftgmac100 *priv)
+ {
+ 	u32 maccr = 0;
+ 
+-	/* Aspeed RMII needs SCU reset to clear status */
+-	if (priv->is_aspeed && priv->netdev->phydev->interface == PHY_INTERFACE_MODE_RMII) {
++	/* Aspeed RMII needs SCU reset to clear status, GM8136 the PMU MAC reset */
++	if ((priv->is_aspeed || priv->rst) &&
++	    priv->netdev->phydev->interface == PHY_INTERFACE_MODE_RMII) {
+ 		int err;
+ 
+ 		err = reset_control_assert(priv->rst);

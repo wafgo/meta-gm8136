@@ -1,0 +1,167 @@
+From cd13e2d8dad42f2c6e9b4db3f604df4411924efd Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:44:18 +0100
+Subject: [PATCH 27/42] mmc: host: add Faraday FTSDC021 SDHCI driver
+
+The FTSDC021 is an SDHCI compatible controller with an on-chip ADMA
+engine.  The capabilities register does not encode the base clock or the
+timeout clock, so the driver takes the maximum clock from the core clock
+and uses the fixed 33 MHz reference for the data timeout counter.  The
+board properties are applied with mmc_of_parse().
+
+Tested on a TriVision camera: the 32 GB SDHC card is detected at 50 MHz, 4
+bit high speed, and reads work.  The card is mounted read-only.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ MAINTAINERS                       |  1 +
+ drivers/mmc/host/Kconfig          | 12 +++++
+ drivers/mmc/host/Makefile         |  1 +
+ drivers/mmc/host/sdhci-ftsdc021.c | 90 +++++++++++++++++++++++++++++++
+ 4 files changed, 104 insertions(+)
+ create mode 100644 drivers/mmc/host/sdhci-ftsdc021.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 5ce1a0eaa..80b2bc177 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -11549,6 +11549,7 @@ F:	arch/arm/mach-grainmedia/
+ F:	drivers/clk/clk-gm8136.c
+ F:	drivers/i2c/busses/i2c-ftiic010.c
+ F:	drivers/irqchip/irq-ftintc030.c
++F:	drivers/mmc/host/sdhci-ftsdc021.c
+ F:	drivers/phy/phy-gm8136-usb.c
+ F:	drivers/pinctrl/pinctrl-gm8136.c
+ F:	drivers/rtc/rtc-ftrtc011.c
+diff --git a/drivers/mmc/host/Kconfig b/drivers/mmc/host/Kconfig
+index 79bfc425e..07e91474a 100644
+--- a/drivers/mmc/host/Kconfig
++++ b/drivers/mmc/host/Kconfig
+@@ -443,6 +443,18 @@ config MMC_SDHCI_BST
+ 	  If you have a controller with this interface, say Y or M here.
+ 	  If unsure, say N.
+ 
++config MMC_SDHCI_FTSDC021
++	tristate "Faraday FTSDC021 SDHCI controller"
++	depends on ARCH_GM8136 || COMPILE_TEST
++	depends on MMC_SDHCI_PLTFM
++	help
++	  This selects the Faraday FTSDC021 SDHCI controller found on
++	  Faraday platforms such as the Grain Media GM8136 SoC.  The
++	  controller supports SD, SDIO and MMC cards and uses an on-chip
++	  ADMA engine for data transfers.
++
++	  If unsure, say N.
++
+ config MMC_SDHCI_F_SDH30
+ 	tristate "SDHCI support for Fujitsu Semiconductor F_SDH30"
+ 	depends on MMC_SDHCI_PLTFM
+diff --git a/drivers/mmc/host/Makefile b/drivers/mmc/host/Makefile
+index fd043afab..f410fb64e 100644
+--- a/drivers/mmc/host/Makefile
++++ b/drivers/mmc/host/Makefile
+@@ -21,6 +21,7 @@ obj-$(CONFIG_MMC_SDHCI_PXAV3)	+= sdhci-pxav3.o
+ obj-$(CONFIG_MMC_SDHCI_PXAV2)	+= sdhci-pxav2.o
+ obj-$(CONFIG_MMC_SDHCI_S3C)	+= sdhci-s3c.o
+ obj-$(CONFIG_MMC_SDHCI_F_SDH30)	+= sdhci_f_sdh30.o
++obj-$(CONFIG_MMC_SDHCI_FTSDC021)	+= sdhci-ftsdc021.o
+ obj-$(CONFIG_MMC_SDHCI_MILBEAUT)	+= sdhci-milbeaut.o
+ obj-$(CONFIG_MMC_SDHCI_SPEAR)	+= sdhci-spear.o
+ obj-$(CONFIG_MMC_SDHCI_AM654)	+= sdhci_am654.o
+diff --git a/drivers/mmc/host/sdhci-ftsdc021.c b/drivers/mmc/host/sdhci-ftsdc021.c
+new file mode 100644
+index 000000000..95b7ce0d6
+--- /dev/null
++++ b/drivers/mmc/host/sdhci-ftsdc021.c
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Faraday FTSDC021 SDHCI controller driver
++ *
++ * The FTSDC021 is an SDHCI-compatible controller found on Faraday
++ * platforms such as the Grain Media GM8136 SoC.
++ */
++
++#include <linux/clk.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++
++#include "sdhci-pltfm.h"
++
++#define FTSDC021_TIMEOUT_CLOCK_HZ	33000000
++
++/*
++ * The capabilities register has no timeout clock field, the data timeout
++ * counter always runs from the fixed 33 MHz reference.
++ */
++static unsigned int ftsdc021_get_timeout_clock(struct sdhci_host *host)
++{
++	return FTSDC021_TIMEOUT_CLOCK_HZ;
++}
++
++static const struct sdhci_ops ftsdc021_ops = {
++	.set_clock		= sdhci_set_clock,
++	.set_bus_width		= sdhci_set_bus_width,
++	.reset			= sdhci_reset,
++	.get_max_clock		= sdhci_pltfm_clk_get_max_clock,
++	.get_timeout_clock	= ftsdc021_get_timeout_clock,
++};
++
++static const struct sdhci_pltfm_data ftsdc021_pdata = {
++	.ops = &ftsdc021_ops,
++	.quirks = SDHCI_QUIRK_CAP_CLOCK_BASE_BROKEN,
++};
++
++static int ftsdc021_probe(struct platform_device *pdev)
++{
++	struct sdhci_pltfm_host *pltfm_host;
++	struct sdhci_host *host;
++	int ret;
++
++	host = sdhci_pltfm_init(pdev, &ftsdc021_pdata, 0);
++	if (IS_ERR(host))
++		return PTR_ERR(host);
++
++	pltfm_host = sdhci_priv(host);
++	pltfm_host->clk = devm_clk_get_enabled(&pdev->dev, NULL);
++	if (IS_ERR(pltfm_host->clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(pltfm_host->clk),
++				     "failed to get SDC clock\n");
++
++	sdhci_get_property(pdev);
++
++	ret = mmc_of_parse(host->mmc);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to parse MMC properties\n");
++
++	ret = sdhci_add_host(host);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to add SDHCI host\n");
++
++	return 0;
++}
++
++static const struct of_device_id ftsdc021_of_match[] = {
++	{ .compatible = "faraday,ftsdc021" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ftsdc021_of_match);
++
++static struct platform_driver ftsdc021_driver = {
++	.driver = {
++		.name = "ftsdc021",
++		.of_match_table = ftsdc021_of_match,
++		.pm = &sdhci_pltfm_pmops,
++	},
++	.probe = ftsdc021_probe,
++	.remove = sdhci_pltfm_remove,
++};
++module_platform_driver(ftsdc021_driver);
++
++MODULE_DESCRIPTION("Faraday FTSDC021 SDHCI driver");
++MODULE_AUTHOR("Wadim Mueller <wafgo01@gmail.com>");
++MODULE_LICENSE("GPL");

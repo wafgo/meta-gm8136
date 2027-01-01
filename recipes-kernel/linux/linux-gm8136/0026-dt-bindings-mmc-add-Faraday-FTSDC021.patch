@@ -1,0 +1,86 @@
+From fff20954222e29301dd34d00c5c325ec31789f83 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:44:18 +0100
+Subject: [PATCH 26/42] dt-bindings: mmc: add Faraday FTSDC021
+
+The FTSDC021 is an SDHCI compatible SD/SDIO controller found on Faraday
+platforms such as the Grain Media GM8136.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ .../bindings/mmc/faraday,ftsdc021.yaml        | 52 +++++++++++++++++++
+ MAINTAINERS                                   |  1 +
+ 2 files changed, 53 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/mmc/faraday,ftsdc021.yaml
+
+diff --git a/Documentation/devicetree/bindings/mmc/faraday,ftsdc021.yaml b/Documentation/devicetree/bindings/mmc/faraday,ftsdc021.yaml
+new file mode 100644
+index 000000000..91db310b3
+--- /dev/null
++++ b/Documentation/devicetree/bindings/mmc/faraday,ftsdc021.yaml
+@@ -0,0 +1,52 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/mmc/faraday,ftsdc021.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Faraday FTSDC021 SDHCI Controller
++
++maintainers:
++  - Wadim Mueller <wafgo01@gmail.com>
++
++description:
++  The Faraday FTSDC021 is an SDHCI-compatible SD/SDIO/MMC controller
++  found on Faraday platforms such as the Grain Media GM8136 SoC.
++
++allOf:
++  - $ref: mmc-controller.yaml#
++
++properties:
++  compatible:
++    items:
++      - const: grainmedia,gm8136-sdhci
++      - const: faraday,ftsdc021
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    maxItems: 1
++
++  clocks:
++    maxItems: 1
++
++required:
++  - compatible
++  - reg
++  - interrupts
++  - clocks
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/interrupt-controller/irq.h>
++
++    mmc@92800000 {
++        compatible = "grainmedia,gm8136-sdhci", "faraday,ftsdc021";
++        reg = <0x92800000 0x1000>;
++        interrupts = <15 IRQ_TYPE_LEVEL_HIGH>;
++        clocks = <&clk 0>;
++        bus-width = <4>;
++    };
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 586593143..5ce1a0eaa 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -11539,6 +11539,7 @@ F:	Documentation/devicetree/bindings/arm/grainmedia.yaml
+ F:	Documentation/devicetree/bindings/i2c/faraday,ftiic010.yaml
+ F:	Documentation/devicetree/bindings/interrupt-controller/faraday,ftintc030.yaml
+ F:	Documentation/devicetree/bindings/mfd/grainmedia,gm8136-pmu.yaml
++F:	Documentation/devicetree/bindings/mmc/faraday,ftsdc021.yaml
+ F:	Documentation/devicetree/bindings/phy/grainmedia,gm8136-usb-phy.yaml
+ F:	Documentation/devicetree/bindings/pinctrl/grainmedia,gm8136-pinctrl.yaml
+ F:	Documentation/devicetree/bindings/rtc/faraday,ftrtc011.yaml

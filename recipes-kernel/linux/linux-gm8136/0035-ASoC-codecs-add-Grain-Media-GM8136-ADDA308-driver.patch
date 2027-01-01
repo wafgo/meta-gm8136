@@ -1,0 +1,414 @@
+From adda4c17057433cd6070c30d1f707eb19e0404d0 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Fri, 1 Jan 2027 14:20:22 +0100
+Subject: [PATCH 35/42] ASoC: codecs: add Grain Media GM8136 ADDA308 driver
+
+Add an ASoC codec driver for the internal ADDA308 audio codec on GM8136
+SoCs, supporting 8/16/32/44.1/48 kHz I2S playback and capture with
+analog/digital gain and mute controls.  Tested on the TriVision camera.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ sound/soc/codecs/Kconfig          |  14 ++
+ sound/soc/codecs/Makefile         |   2 +
+ sound/soc/codecs/gm8136-adda308.c | 338 ++++++++++++++++++++++++++++++
+ 3 files changed, 354 insertions(+)
+ create mode 100644 sound/soc/codecs/gm8136-adda308.c
+
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index ba59dabee..72c6da05d 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -129,6 +129,7 @@ config SND_SOC_ALL_CODECS
+ 	imply SND_SOC_ES7241
+ 	imply SND_SOC_FRAMER
+ 	imply SND_SOC_FS210X
++	imply SND_SOC_GM8136_ADDA308
+ 	imply SND_SOC_GTM601
+ 	imply SND_SOC_HDAC_HDMI
+ 	imply SND_SOC_HDAC_HDA
+@@ -1367,6 +1368,19 @@ config SND_SOC_FS210X
+ 	  Digital Input Class-D Power Amplifiers with Enhanced Signal Processing.
+ 	  The amplifiers support I2C and I2S/TDM.
+ 
++config SND_SOC_GM8136_ADDA308
++	tristate "Grain Media GM8136 ADDA308 internal audio codec"
++	depends on ARCH_GM8136 || COMPILE_TEST
++	depends on HAS_IOMEM
++	select REGMAP_MMIO
++	help
++	  Say yes here to build support for the internal ADDA308 audio codec
++	  integrated into Grain Media GM8136 SoCs.  The codec provides an
++	  analog microphone input, line-out and speaker outputs over I2S.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called snd-soc-gm8136-adda308.
++
+ config SND_SOC_GTM601
+ 	tristate 'GTM601 UMTS modem audio codec'
+ 
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index 3826f9e4f..776e0f99b 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -145,6 +145,7 @@ snd-soc-es9356-y := es9356.o
+ snd-soc-framer-y := framer-codec.o
+ snd-soc-fs-amp-lib-y := fs-amp-lib.o
+ snd-soc-fs210x-y := fs210x.o
++snd-soc-gm8136-adda308-y := gm8136-adda308.o
+ snd-soc-gtm601-y := gtm601.o
+ snd-soc-hdac-hdmi-y := hdac_hdmi.o
+ snd-soc-hdac-hda-y := hdac_hda.o
+@@ -593,6 +594,7 @@ obj-$(CONFIG_SND_SOC_ES9356)    += snd-soc-es9356.o
+ obj-$(CONFIG_SND_SOC_FRAMER)	+= snd-soc-framer.o
+ obj-$(CONFIG_SND_SOC_FS_AMP_LIB)+= snd-soc-fs-amp-lib.o
+ obj-$(CONFIG_SND_SOC_FS210X)	+= snd-soc-fs210x.o
++obj-$(CONFIG_SND_SOC_GM8136_ADDA308) += snd-soc-gm8136-adda308.o
+ obj-$(CONFIG_SND_SOC_GTM601)    += snd-soc-gtm601.o
+ obj-$(CONFIG_SND_SOC_HDAC_HDMI) += snd-soc-hdac-hdmi.o
+ obj-$(CONFIG_SND_SOC_HDAC_HDA) += snd-soc-hdac-hda.o
+diff --git a/sound/soc/codecs/gm8136-adda308.c b/sound/soc/codecs/gm8136-adda308.c
+new file mode 100644
+index 000000000..525161d08
+--- /dev/null
++++ b/sound/soc/codecs/gm8136-adda308.c
+@@ -0,0 +1,338 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Internal ADDA308 audio codec for the Grain Media GM8136 SoC.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <sound/core.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include <sound/tlv.h>
++
++#define ADDA308_CTRL0			0x00
++#define ADDA308_ADC_GAIN		0x04
++#define ADDA308_ADC_CTRL		0x08
++#define ADDA308_DAC_CTRL		0x0c
++#define ADDA308_ANA_CTRL		0x10
++
++#define ADDA308_CTRL0_RESET		BIT(0)
++#define ADDA308_CTRL0_MASTER		BIT(1)
++#define ADDA308_CTRL0_SILENCE		BIT(2)
++#define ADDA308_CTRL0_LOOPBACK		BIT(3)
++#define ADDA308_CTRL0_AD_FS_MASK	GENMASK(7, 4)
++#define ADDA308_CTRL0_DA_FS_MASK	GENMASK(11, 8)
++#define ADDA308_CTRL0_FMT_MASK		GENMASK(15, 14)
++#define ADDA308_CTRL0_FMT_I2S		FIELD_PREP(ADDA308_CTRL0_FMT_MASK, 1)
++#define ADDA308_CTRL0_DMIC_EN		BIT(16)
++#define ADDA308_CTRL0_ADC_FE_PD		BIT(18)
++#define ADDA308_CTRL0_ADC_PD		BIT(20)
++#define ADDA308_CTRL0_DAC_PD		BIT(22)
++#define ADDA308_CTRL0_SPK_PD		BIT(27)
++#define ADDA308_CTRL0_MICBIAS_PD	BIT(28)
++#define ADDA308_CTRL0_MIC_SE		BIT(30)
++
++#define ADDA308_ADC_GAIN_BOOST_MASK	GENMASK(3, 2)
++#define ADDA308_ADC_GAIN_BOOST_20DB	FIELD_PREP(ADDA308_ADC_GAIN_BOOST_MASK, 1)
++#define ADDA308_ADC_GAIN_MUTE		BIT(4)
++#define ADDA308_ADC_GAIN_IV_MASK	GENMASK(11, 6)
++#define ADDA308_ADC_GAIN_ADV_MASK	GENMASK(24, 18)
++
++#define ADDA308_ADC_CTRL_GAIN_MASK	GENMASK(1, 0)
++#define ADDA308_ADC_CTRL_DEM		BIT(2)
++#define ADDA308_ADC_CTRL_DWA		BIT(3)
++#define ADDA308_ADC_CTRL_HPF		BIT(4)
++#define ADDA308_ADC_CTRL_ALC_EN		BIT(5)
++#define ADDA308_ADC_CTRL_NGTH_MASK	GENMASK(9, 7)
++#define ADDA308_ADC_CTRL_MAX_MASK	GENMASK(12, 10)
++#define ADDA308_ADC_CTRL_MIN_MASK	GENMASK(15, 13)
++#define ADDA308_ADC_CTRL_RSVD_MASK	GENMASK(19, 16)
++
++#define ADDA308_DAC_CTRL_DAV_MASK	GENMASK(6, 0)
++#define ADDA308_DAC_CTRL_LOUT_MUTE	BIT(7)
++#define ADDA308_DAC_CTRL_LOUT_PD	BIT(8)
++#define ADDA308_DAC_CTRL_SPK_GAIN_MASK	GENMASK(10, 9)
++#define ADDA308_DAC_CTRL_SDM_GAIN_MASK	GENMASK(13, 12)
++#define ADDA308_DAC_CTRL_MOD_EN		BIT(14)
++#define ADDA308_DAC_CTRL_HP_MUTE	BIT(16)
++#define ADDA308_DAC_CTRL_SPV_MASK	GENMASK(26, 25)
++
++#define ADDA308_ANA_CTRL_HYS_MASK	GENMASK(1, 0)
++#define ADDA308_ANA_CTRL_DT_MASK	GENMASK(3, 2)
++#define ADDA308_ANA_CTRL_CM_EN		BIT(4)
++#define ADDA308_ANA_CTRL_HPF_MASK	GENMASK(10, 5)
++#define ADDA308_ANA_CTRL_IRSEL_MASK	GENMASK(18, 16)
++#define ADDA308_ANA_CTRL_SCF_PD		BIT(19)
++#define ADDA308_ANA_CTRL_IRSEL_SPK_MASK	GENMASK(26, 24)
++#define ADDA308_ANA_CTRL_PD		BIT(28)
++#define ADDA308_ANA_CTRL_PWR_EN		BIT(29)
++
++#define ADDA308_RATES	(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | \
++			 SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 | \
++			 SNDRV_PCM_RATE_48000)
++
++struct gm8136_adda308 {
++	struct regmap *regmap;
++	bool master;
++};
++
++static const DECLARE_TLV_DB_SCALE(adda308_in_analog_tlv, -2700, 100, 0);
++static const DECLARE_TLV_DB_SCALE(adda308_digital_tlv, -9700, 100, 0);
++
++static const struct snd_kcontrol_new gm8136_adda308_controls[] = {
++	SOC_SINGLE_TLV("Capture Volume", ADDA308_ADC_GAIN, 6, 0x3f, 0,
++		       adda308_in_analog_tlv),
++	SOC_SINGLE_TLV("Capture Digital Volume", ADDA308_ADC_GAIN, 18, 0x7f, 0,
++		       adda308_digital_tlv),
++	SOC_SINGLE("Capture Switch", ADDA308_ADC_GAIN, 4, 1, 1),
++	SOC_SINGLE("Mic Boost Switch", ADDA308_ADC_GAIN, 2, 1, 0),
++	SOC_SINGLE_TLV("Playback Volume", ADDA308_DAC_CTRL, 0, 0x7f, 0,
++		       adda308_digital_tlv),
++	SOC_SINGLE("Line Out Playback Switch", ADDA308_DAC_CTRL, 7, 1, 1),
++	SOC_SINGLE("Digital Loopback Switch", ADDA308_CTRL0, 3, 1, 0),
++};
++
++static void gm8136_adda308_apply(struct regmap *map)
++{
++	regmap_update_bits(map, ADDA308_CTRL0, ADDA308_CTRL0_RESET,
++			   ADDA308_CTRL0_RESET);
++	usleep_range(10000, 12000);
++	regmap_update_bits(map, ADDA308_CTRL0, ADDA308_CTRL0_RESET, 0);
++}
++
++static int gm8136_adda308_fs_code(unsigned int rate)
++{
++	/* Divider codes for 24 MHz MCLK (12 MHz internal ADDA clock). */
++	switch (rate) {
++	case 8000:
++		return 0x04;
++	case 16000:
++		return 0x01;
++	case 32000:
++		return 0x07;
++	case 44100:
++		return 0x0d;
++	case 48000:
++		return 0x06;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int gm8136_adda308_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
++{
++	struct gm8136_adda308 *adda = snd_soc_component_get_drvdata(dai->component);
++
++	if ((fmt & SND_SOC_DAIFMT_FORMAT_MASK) != SND_SOC_DAIFMT_I2S)
++		return -EINVAL;
++
++	if ((fmt & SND_SOC_DAIFMT_INV_MASK) != SND_SOC_DAIFMT_NB_NF)
++		return -EINVAL;
++
++	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
++	case SND_SOC_DAIFMT_CBP_CFP:
++		adda->master = true;
++		break;
++	case SND_SOC_DAIFMT_CBC_CFC:
++		adda->master = false;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	regmap_update_bits(adda->regmap, ADDA308_CTRL0,
++			   ADDA308_CTRL0_MASTER | ADDA308_CTRL0_FMT_MASK,
++			   (adda->master ? ADDA308_CTRL0_MASTER : 0) |
++			   ADDA308_CTRL0_FMT_I2S);
++	gm8136_adda308_apply(adda->regmap);
++
++	return 0;
++}
++
++static int gm8136_adda308_hw_params(struct snd_pcm_substream *substream,
++				    struct snd_pcm_hw_params *params,
++				    struct snd_soc_dai *dai)
++{
++	struct gm8136_adda308 *adda = snd_soc_component_get_drvdata(dai->component);
++	int fs;
++
++	fs = gm8136_adda308_fs_code(params_rate(params));
++	if (fs < 0)
++		return fs;
++
++	regmap_update_bits(adda->regmap, ADDA308_CTRL0,
++			   ADDA308_CTRL0_AD_FS_MASK | ADDA308_CTRL0_DA_FS_MASK,
++			   FIELD_PREP(ADDA308_CTRL0_AD_FS_MASK, fs) |
++			   FIELD_PREP(ADDA308_CTRL0_DA_FS_MASK, fs));
++	gm8136_adda308_apply(adda->regmap);
++
++	return 0;
++}
++
++static const struct snd_soc_dai_ops gm8136_adda308_dai_ops = {
++	.set_fmt = gm8136_adda308_set_fmt,
++	.hw_params = gm8136_adda308_hw_params,
++};
++
++static struct snd_soc_dai_driver gm8136_adda308_dai = {
++	.name = "gm8136-adda308",
++	.playback = {
++		.stream_name = "Playback",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = ADDA308_RATES,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++	.capture = {
++		.stream_name = "Capture",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = ADDA308_RATES,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++	.ops = &gm8136_adda308_dai_ops,
++	.symmetric_rate = 1,
++};
++
++static const struct snd_soc_component_driver gm8136_adda308_component = {
++	.controls = gm8136_adda308_controls,
++	.num_controls = ARRAY_SIZE(gm8136_adda308_controls),
++};
++
++static void gm8136_adda308_hw_init(struct gm8136_adda308 *adda)
++{
++	struct regmap *map = adda->regmap;
++
++	regmap_update_bits(map, ADDA308_ANA_CTRL,
++			   ADDA308_ANA_CTRL_PD | ADDA308_ANA_CTRL_PWR_EN,
++			   ADDA308_ANA_CTRL_PWR_EN);
++	gm8136_adda308_apply(map);
++
++	/* Enable I2S mode, analog mic, ADC/DAC, line-out path (speaker off). */
++	regmap_update_bits(map, ADDA308_CTRL0,
++			   ADDA308_CTRL0_MASTER | ADDA308_CTRL0_SILENCE |
++			   ADDA308_CTRL0_LOOPBACK | ADDA308_CTRL0_FMT_MASK |
++			   ADDA308_CTRL0_DMIC_EN | ADDA308_CTRL0_ADC_FE_PD |
++			   ADDA308_CTRL0_ADC_PD | ADDA308_CTRL0_DAC_PD |
++			   ADDA308_CTRL0_SPK_PD | ADDA308_CTRL0_MICBIAS_PD |
++			   ADDA308_CTRL0_MIC_SE,
++			   ADDA308_CTRL0_FMT_I2S | ADDA308_CTRL0_SPK_PD |
++			   ADDA308_CTRL0_MIC_SE);
++
++	/* Analog mic +20 dB boost, +15 dB analog gain, 0 dB digital gain. */
++	regmap_update_bits(map, ADDA308_ADC_GAIN,
++			   GENMASK(1, 0) | ADDA308_ADC_GAIN_BOOST_MASK |
++			   ADDA308_ADC_GAIN_MUTE | ADDA308_ADC_GAIN_IV_MASK |
++			   ADDA308_ADC_GAIN_ADV_MASK,
++			   ADDA308_ADC_GAIN_BOOST_20DB |
++			   FIELD_PREP(ADDA308_ADC_GAIN_IV_MASK, 0x1b + 15) |
++			   FIELD_PREP(ADDA308_ADC_GAIN_ADV_MASK, 0x61));
++
++	/* ADC gain +1.5 dB, DWA on, HPF/ALC off. */
++	regmap_update_bits(map, ADDA308_ADC_CTRL,
++			   ADDA308_ADC_CTRL_GAIN_MASK | ADDA308_ADC_CTRL_DEM |
++			   ADDA308_ADC_CTRL_DWA | ADDA308_ADC_CTRL_HPF |
++			   ADDA308_ADC_CTRL_ALC_EN | ADDA308_ADC_CTRL_NGTH_MASK |
++			   ADDA308_ADC_CTRL_MAX_MASK | ADDA308_ADC_CTRL_MIN_MASK |
++			   ADDA308_ADC_CTRL_RSVD_MASK,
++			   FIELD_PREP(ADDA308_ADC_CTRL_GAIN_MASK, 1) |
++			   ADDA308_ADC_CTRL_DWA |
++			   FIELD_PREP(ADDA308_ADC_CTRL_RSVD_MASK, 0xf));
++
++	/* 0 dB DAC gain, line-out powered and unmuted, modulator enabled. */
++	regmap_update_bits(map, ADDA308_DAC_CTRL,
++			   ADDA308_DAC_CTRL_DAV_MASK | ADDA308_DAC_CTRL_LOUT_MUTE |
++			   ADDA308_DAC_CTRL_LOUT_PD | ADDA308_DAC_CTRL_SPK_GAIN_MASK |
++			   ADDA308_DAC_CTRL_SDM_GAIN_MASK | ADDA308_DAC_CTRL_MOD_EN |
++			   ADDA308_DAC_CTRL_HP_MUTE | ADDA308_DAC_CTRL_SPV_MASK,
++			   FIELD_PREP(ADDA308_DAC_CTRL_DAV_MASK, 0x61) |
++			   FIELD_PREP(ADDA308_DAC_CTRL_SPK_GAIN_MASK, 1) |
++			   FIELD_PREP(ADDA308_DAC_CTRL_SDM_GAIN_MASK, 1) |
++			   ADDA308_DAC_CTRL_MOD_EN);
++
++	/* Normal analog bias, SCF enabled for line-out. */
++	regmap_update_bits(map, ADDA308_ANA_CTRL,
++			   ADDA308_ANA_CTRL_HYS_MASK | ADDA308_ANA_CTRL_DT_MASK |
++			   ADDA308_ANA_CTRL_CM_EN | ADDA308_ANA_CTRL_HPF_MASK |
++			   ADDA308_ANA_CTRL_IRSEL_MASK | ADDA308_ANA_CTRL_SCF_PD |
++			   ADDA308_ANA_CTRL_IRSEL_SPK_MASK | ADDA308_ANA_CTRL_PD,
++			   FIELD_PREP(ADDA308_ANA_CTRL_DT_MASK, 1) |
++			   ADDA308_ANA_CTRL_CM_EN |
++			   FIELD_PREP(ADDA308_ANA_CTRL_IRSEL_MASK, 4) |
++			   FIELD_PREP(ADDA308_ANA_CTRL_IRSEL_SPK_MASK, 4));
++
++	regmap_update_bits(map, ADDA308_CTRL0, ADDA308_CTRL0_MASTER,
++			   ADDA308_CTRL0_MASTER);
++	gm8136_adda308_apply(map);
++}
++
++static const struct regmap_config gm8136_adda308_regmap_config = {
++	.reg_bits = 32,
++	.val_bits = 32,
++	.reg_stride = 4,
++	.max_register = 0x14,
++};
++
++static int gm8136_adda308_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct gm8136_adda308 *adda;
++	void __iomem *base;
++	struct clk *clk;
++
++	adda = devm_kzalloc(dev, sizeof(*adda), GFP_KERNEL);
++	if (!adda)
++		return -ENOMEM;
++
++	base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++
++	clk = devm_clk_get_enabled(dev, "apb");
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk),
++				     "failed to get APB clock\n");
++
++	clk = devm_clk_get_enabled(dev, "mclk");
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk),
++				     "failed to get MCLK\n");
++
++	adda->regmap = devm_regmap_init_mmio(dev, base,
++					     &gm8136_adda308_regmap_config);
++	if (IS_ERR(adda->regmap))
++		return PTR_ERR(adda->regmap);
++
++	adda->master = true;
++	platform_set_drvdata(pdev, adda);
++	gm8136_adda308_hw_init(adda);
++
++	return devm_snd_soc_register_component(dev, &gm8136_adda308_component,
++					       &gm8136_adda308_dai, 1);
++}
++
++static const struct of_device_id gm8136_adda308_of_match[] = {
++	{ .compatible = "grainmedia,gm8136-adda308" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gm8136_adda308_of_match);
++
++static struct platform_driver gm8136_adda308_driver = {
++	.driver = {
++		.name = "gm8136-adda308",
++		.of_match_table = gm8136_adda308_of_match,
++	},
++	.probe = gm8136_adda308_probe,
++};
++module_platform_driver(gm8136_adda308_driver);
++
++MODULE_AUTHOR("Wadim Mueller <wafgo01@gmail.com>");
++MODULE_DESCRIPTION("Grain Media GM8136 ADDA308 audio codec driver");
++MODULE_LICENSE("GPL");

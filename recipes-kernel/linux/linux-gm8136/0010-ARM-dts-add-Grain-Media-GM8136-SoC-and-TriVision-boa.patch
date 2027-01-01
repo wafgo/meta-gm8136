@@ -1,0 +1,161 @@
+From 589483beac5ef323f9712829c6958ed2631ee1cb Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 21:56:19 +0100
+Subject: [PATCH 10/42] ARM: dts: add Grain Media GM8136 SoC and TriVision
+ board
+
+Add the GM8136 SoC device tree with the FA626TE CPU, FTINTC030
+interrupt controller, FTTMR010 timer, UART and 25 MHz peripheral clock.
+The TriVision board adds 128 MB of DDR2 and the serial console.  DDR is
+remapped to address 0 by the boot ROM loader.
+
+Tested on a TriVision camera: boots to an initramfs shell on ttyS0.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ MAINTAINERS                                   |  1 +
+ arch/arm/boot/dts/Makefile                    |  1 +
+ arch/arm/boot/dts/grainmedia/Makefile         |  2 +
+ .../dts/grainmedia/grainmedia-gm8136.dtsi     | 69 +++++++++++++++++++
+ .../boot/dts/grainmedia/trivision-camera.dts  | 22 ++++++
+ 5 files changed, 95 insertions(+)
+ create mode 100644 arch/arm/boot/dts/grainmedia/Makefile
+ create mode 100644 arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
+ create mode 100644 arch/arm/boot/dts/grainmedia/trivision-camera.dts
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 886064476..8ebe70194 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -11537,6 +11537,7 @@ L:	linux-arm-kernel@lists.infradead.org (moderated for non-subscribers)
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/arm/grainmedia.yaml
+ F:	Documentation/devicetree/bindings/interrupt-controller/faraday,ftintc030.yaml
++F:	arch/arm/boot/dts/grainmedia/
+ F:	arch/arm/mach-grainmedia/
+ F:	drivers/irqchip/irq-ftintc030.c
+ 
+diff --git a/arch/arm/boot/dts/Makefile b/arch/arm/boot/dts/Makefile
+index 28fba538d..609559a1f 100644
+--- a/arch/arm/boot/dts/Makefile
++++ b/arch/arm/boot/dts/Makefile
+@@ -13,6 +13,7 @@ subdir-y += calxeda
+ subdir-y += cirrus
+ subdir-y += cnxt
+ subdir-y += gemini
++subdir-y += grainmedia
+ subdir-y += hisilicon
+ subdir-y += hpe
+ subdir-y += intel
+diff --git a/arch/arm/boot/dts/grainmedia/Makefile b/arch/arm/boot/dts/grainmedia/Makefile
+new file mode 100644
+index 000000000..b3ca61497
+--- /dev/null
++++ b/arch/arm/boot/dts/grainmedia/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0
++dtb-$(CONFIG_ARCH_GM8136) += trivision-camera.dtb
+diff --git a/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi b/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
+new file mode 100644
+index 000000000..60815543d
+--- /dev/null
++++ b/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
++/*
++ * Device tree include for the Grain Media GM8136 / GM8136S camera SoC.
++ *
++ * DDR is remapped to physical address 0 by the boot ROM loader (nsboot).
++ */
++
++#include <dt-bindings/interrupt-controller/irq.h>
++
++/ {
++	#address-cells = <1>;
++	#size-cells = <1>;
++	interrupt-parent = <&intc>;
++
++	aliases {
++		serial0 = &uart0;
++	};
++
++	clocks {
++		pclk: pclk {
++			compatible = "fixed-clock";
++			#clock-cells = <0>;
++			clock-frequency = <25000000>;
++			clock-output-names = "pclk";
++		};
++	};
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		cpu@0 {
++			compatible = "faraday,fa626te";
++			device_type = "cpu";
++			reg = <0>;
++		};
++	};
++
++	soc {
++		compatible = "simple-bus";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		intc: interrupt-controller@96000000 {
++			compatible = "grainmedia,gm8136-intc", "faraday,ftintc030";
++			reg = <0x96000000 0x1000>;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++
++		uart0: serial@90700000 {
++			compatible = "ns16550a";
++			reg = <0x90700000 0x1000>;
++			reg-shift = <2>;
++			reg-io-width = <4>;
++			clock-frequency = <25000000>;
++			interrupts = <21 IRQ_TYPE_LEVEL_HIGH>;
++		};
++
++		timer: timer@90d00000 {
++			compatible = "grainmedia,gm8136-timer";
++			reg = <0x90d00000 0x1000>;
++			interrupts = <14 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pclk>;
++			clock-names = "PCLK";
++		};
++	};
++};
+diff --git a/arch/arm/boot/dts/grainmedia/trivision-camera.dts b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+new file mode 100644
+index 000000000..6b4242be9
+--- /dev/null
++++ b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
++/*
++ * Device tree for the TriVision camera.
++ */
++
++/dts-v1/;
++
++#include "grainmedia-gm8136.dtsi"
++
++/ {
++	model = "TriVision";
++	compatible = "trivision,camera", "grainmedia,gm8136s", "grainmedia,gm8136";
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++	};
++
++	memory@0 {
++		device_type = "memory";
++		reg = <0x0 0x8000000>;
++	};
++};

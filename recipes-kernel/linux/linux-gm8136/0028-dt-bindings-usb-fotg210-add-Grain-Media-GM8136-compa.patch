@@ -1,0 +1,47 @@
+From 0ea12e7cc79170a836504405fefb3d5fb1861edb Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:44:24 +0100
+Subject: [PATCH 28/42] dt-bindings: usb: fotg210: add Grain Media GM8136
+ compatible
+
+The GM8136 integrates the Faraday FOTG210 USB controller.  Add the SoC
+specific compatible with faraday,fotg210 as fallback.  The controller
+needs its PHY, so require it.
+
+Tested on a TriVision camera with a mt7601u WLAN stick in host mode.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ .../devicetree/bindings/usb/faraday,fotg210.yaml     | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/usb/faraday,fotg210.yaml b/Documentation/devicetree/bindings/usb/faraday,fotg210.yaml
+index b97ba5350..4d75f6f27 100644
+--- a/Documentation/devicetree/bindings/usb/faraday,fotg210.yaml
++++ b/Documentation/devicetree/bindings/usb/faraday,fotg210.yaml
+@@ -13,12 +13,24 @@ maintainers:
+ allOf:
+   - $ref: usb-drd.yaml#
+   - $ref: usb-hcd.yaml#
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: grainmedia,gm8136-fotg210
++    then:
++      required:
++        - phys
++        - phy-names
+ 
+ properties:
+   compatible:
+     oneOf:
+       - const: faraday,fotg200
+       - const: faraday,fotg210
++      - items:
++          - const: grainmedia,gm8136-fotg210
++          - const: faraday,fotg210
+       - items:
+           - const: cortina,gemini-usb
+           - const: faraday,fotg200

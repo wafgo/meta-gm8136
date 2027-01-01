@@ -1,0 +1,822 @@
+From 52730a3d0533c40d3dfbe26e3bb866bad78f7f36 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Fri, 1 Jan 2027 15:50:17 +0100
+Subject: [PATCH 40/42] media: i2c: add Sony IMX222/IMX323 sensor driver and
+ GM8136 camera clocks
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ .../boot/dts/grainmedia/trivision-camera.dts  |  21 +
+ drivers/clk/clk-gm8136.c                      | 111 +++++-
+ drivers/media/i2c/Kconfig                     |  11 +
+ drivers/media/i2c/Makefile                    |   1 +
+ drivers/media/i2c/imx222.c                    | 370 ++++++++++++++++++
+ drivers/pinctrl/pinctrl-gm8136.c              |  82 ++++
+ .../dt-bindings/clock/grainmedia,gm8136-pmu.h |   8 +
+ .../dt-bindings/reset/grainmedia,gm8136-pmu.h |   2 +
+ 8 files changed, 605 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/media/i2c/imx222.c
+
+diff --git a/arch/arm/boot/dts/grainmedia/trivision-camera.dts b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+index 2a4758379..18c72ee26 100644
+--- a/arch/arm/boot/dts/grainmedia/trivision-camera.dts
++++ b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+@@ -142,6 +142,17 @@ &i2c0 {
+ 	pinctrl-0 = <&i2c0_pins>;
+ 	status = "okay";
+ 
++	imx222: camera-sensor@1a {
++		compatible = "sony,imx222";
++		reg = <0x1a>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&extclk_pins>;
++		clocks = <&pmu GM8136_CLK_EXTCLK>;
++		assigned-clocks = <&pmu GM8136_CLK_EXTCLK>;
++		assigned-clock-rates = <36000000>;
++		reset-gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
++	};
++
+ 	isl1208: rtc@6f {
+ 		compatible = "isil,isl1208";
+ 		reg = <0x6f>;
+@@ -166,6 +177,16 @@ &osc_xtal {
+ };
+ 
+ &pinctrl {
++	extclk_pins: extclk-pins {
++		function = "extclk";
++		groups = "extclkgrp";
++	};
++
++	bayer0_pins: bayer0-pins {
++		function = "bayer0";
++		groups = "bayer0grp";
++	};
++
+ 	i2c0_pins: i2c0-pins {
+ 		function = "i2c0";
+ 		groups = "i2c0grp";
+diff --git a/drivers/clk/clk-gm8136.c b/drivers/clk/clk-gm8136.c
+index 576c42e17..9078a9924 100644
+--- a/drivers/clk/clk-gm8136.c
++++ b/drivers/clk/clk-gm8136.c
+@@ -27,6 +27,9 @@
+ #define GM8136_PMU_SPI_DIV		0x6c
+ #define GM8136_PMU_DIV_CTRL		0x70
+ #define GM8136_PMU_ADDA_DIV		0x74
++#define GM8136_PMU_EXTCLK_DIV		0x78
++#define GM8136_PMU_ISP_PWM		0x90
++#define GM8136_PMU_MCP100_PWM		0x98
+ #define GM8136_PMU_IP_RESET		0xa0
+ #define GM8136_PMU_HC_CLK_OFF		0xac
+ #define GM8136_PMU_AXI_CLK_OFF		0xb0
+@@ -36,14 +39,20 @@
+ #define GM8136_PMU_RTC_CLK_SEL_BIT	BIT(0)
+ 
+ #define GM8136_PMU_AXI_INTC_BIT		BIT(8)
++#define GM8136_PMU_ISP_AXI_BIT		BIT(16)
++#define GM8136_PMU_VCAP_AXI_BIT		BIT(17)
+ #define GM8136_PMU_ADDA_MCLK_BIT	BIT(2)
+ #define GM8136_PMU_SARADC_BIT		BIT(3)
++#define GM8136_PMU_EXTCLK_BIT		BIT(4)
+ #define GM8136_PMU_RMII_CKO_BIT		BIT(5)
++#define GM8136_PMU_ISP_PIX_BIT		BIT(9)
+ #define GM8136_PMU_USB_PHY_BIT		BIT(0)
+ #define GM8136_PMU_RMII_MAC_BIT		BIT(11)
++#define GM8136_PMU_MCP100_BIT		BIT(12)
+ #define GM8136_PMU_USB_BIT		BIT(9)
+ #define GM8136_PMU_SPI_BIT		BIT(15)
+ #define GM8136_PMU_SDC_BIT		BIT(14)
++#define GM8136_PMU_ISP_AHB_BIT		BIT(21)
+ #define GM8136_PMU_UART0_BIT		BIT(0)
+ #define GM8136_PMU_SSP0_BIT		BIT(4)
+ #define GM8136_PMU_ADDA_APB_BIT		BIT(6)
+@@ -57,7 +66,7 @@
+ #define GM8136_PMU_TIMER1_BIT		BIT(12)
+ #define GM8136_PMU_TIMER2_BIT		BIT(13)
+ 
+-#define GM8136_CLK_NUM			20
++#define GM8136_CLK_NUM			28
+ 
+ static const unsigned int gm8136_reset_bits[] = {
+ 	[GM8136_RESET_MAC]	= 18,
+@@ -66,6 +75,8 @@ static const unsigned int gm8136_reset_bits[] = {
+ 	[GM8136_RESET_SUBLVDS]	= 23,
+ 	[GM8136_RESET_DPHY]	= 24,
+ 	[GM8136_RESET_CSIRX]	= 25,
++	[GM8136_RESET_VCAP]	= 0,
++	[GM8136_RESET_ISP]	= 3,
+ };
+ 
+ struct gm8136_gate {
+@@ -401,6 +412,60 @@ static const struct clk_ops gm8136_gate_ops = {
+ 	.is_enabled = gm8136_gate_is_enabled,
+ };
+ 
++static int gm8136_pwm_gate_enable(struct clk_hw *hw)
++{
++	struct gm8136_gate *gate = to_gm8136_gate(hw);
++	u32 val;
++
++	regmap_update_bits(gate->map, gate->reg, 0xffff0007, 0xffff0001);
++	return regmap_read_poll_timeout_atomic(gate->map, gate->reg, val,
++					       !(val & BIT(0)), 10, 10000);
++}
++
++static void gm8136_pwm_gate_disable(struct clk_hw *hw)
++{
++	struct gm8136_gate *gate = to_gm8136_gate(hw);
++	u32 val;
++
++	regmap_update_bits(gate->map, gate->reg, 0x7, 0x7);
++	regmap_read_poll_timeout_atomic(gate->map, gate->reg, val,
++					!(val & BIT(0)), 10, 10000);
++}
++
++static int gm8136_pwm_gate_is_enabled(struct clk_hw *hw)
++{
++	struct gm8136_gate *gate = to_gm8136_gate(hw);
++	u32 val;
++
++	regmap_read(gate->map, gate->reg, &val);
++	return !(val & BIT(2));
++}
++
++static const struct clk_ops gm8136_pwm_gate_ops = {
++	.enable = gm8136_pwm_gate_enable,
++	.disable = gm8136_pwm_gate_disable,
++	.is_enabled = gm8136_pwm_gate_is_enabled,
++};
++
++static struct clk_hw *gm8136_register_pwm_gate(const struct gm8136_clk_ctx *ctx,
++					       const char *name,
++					       struct clk_hw *parent,
++					       u32 reg)
++{
++	const struct clk_parent_data pdata = { .hw = parent };
++	struct gm8136_gate *gate;
++
++	gate = gm8136_alloc(ctx, sizeof(*gate));
++	if (!gate)
++		return ERR_PTR(-ENOMEM);
++
++	gate->map = ctx->map;
++	gate->reg = reg;
++
++	return gm8136_register(ctx, gate, &gate->hw, name,
++			       &gm8136_pwm_gate_ops, &pdata, 1, 0);
++}
++
+ static struct clk_hw *gm8136_register_gate(const struct gm8136_clk_ctx *ctx,
+ 					   const char *name,
+ 					   struct clk_hw *parent,
+@@ -539,6 +604,7 @@ static int gm8136_register_clocks(const struct gm8136_clk_ctx *ctx,
+ 	struct clk_parent_data pll2_pll1_parents[2];
+ 	struct clk_parent_data sdc_parents[2];
+ 	struct clk_parent_data audio_parents[3];
++	struct clk_parent_data extclk_parents[3];
+ 	int i;
+ 
+ 	pll1_div2 = gm8136_register_div_fixed(ctx, "gm8136_pll1_div2", pll1,
+@@ -707,6 +773,49 @@ static int gm8136_register_clocks(const struct gm8136_clk_ctx *ctx,
+ 				     GM8136_PMU_HC_CLK_OFF,
+ 				     GM8136_PMU_USB_PHY_BIT);
+ 
++	extclk_parents[0] = (struct clk_parent_data){ .hw = pll3 };
++	extclk_parents[1] = xtal_parent;
++	extclk_parents[2] = (struct clk_parent_data){ .hw = pll2 };
++	mux = gm8136_register_mux(ctx, "gm8136_extclk_mux", extclk_parents, 3,
++				  NULL, GM8136_PMU_CLK_SEL, 1, 2);
++	if (IS_ERR(mux))
++		return PTR_ERR(mux);
++	div = gm8136_register_div(ctx, "gm8136_extclk_div", mux,
++				  GM8136_PMU_EXTCLK_DIV, 16, 6, false);
++	if (IS_ERR(div))
++		return PTR_ERR(div);
++	hws[GM8136_CLK_EXTCLK] =
++		gm8136_register_gate(ctx, "gm8136_extclk", div,
++				     CLK_SET_RATE_PARENT,
++				     GM8136_PMU_HC_CLK_OFF,
++				     GM8136_PMU_EXTCLK_BIT);
++	hws[GM8136_CLK_ISP_AXI] =
++		gm8136_register_gate(ctx, "gm8136_isp_axi", gm8136_ahb, 0,
++				     GM8136_PMU_AXI_CLK_OFF,
++				     GM8136_PMU_ISP_AXI_BIT);
++	hws[GM8136_CLK_ISP_AHB] =
++		gm8136_register_gate(ctx, "gm8136_isp_ahb", gm8136_ahb, 0,
++				     GM8136_PMU_AHB_CLK_OFF,
++				     GM8136_PMU_ISP_AHB_BIT);
++	hws[GM8136_CLK_ISP_PIX] =
++		gm8136_register_gate(ctx, "gm8136_isp_pix", pll3, 0,
++				     GM8136_PMU_HC_CLK_OFF,
++				     GM8136_PMU_ISP_PIX_BIT);
++	hws[GM8136_CLK_ISP_CORE] =
++		gm8136_register_pwm_gate(ctx, "gm8136_isp_core", pll3,
++					 GM8136_PMU_ISP_PWM);
++	hws[GM8136_CLK_VCAP_AXI] =
++		gm8136_register_gate(ctx, "gm8136_vcap_axi", gm8136_ahb, 0,
++				     GM8136_PMU_AXI_CLK_OFF,
++				     GM8136_PMU_VCAP_AXI_BIT);
++	hws[GM8136_CLK_MCP100] =
++		gm8136_register_gate(ctx, "gm8136_mcp100", gm8136_ahb, 0,
++				     GM8136_PMU_AHB_CLK_OFF,
++				     GM8136_PMU_MCP100_BIT);
++	hws[GM8136_CLK_MCP100_CORE] =
++		gm8136_register_pwm_gate(ctx, "gm8136_mcp100_core", pll1,
++					 GM8136_PMU_MCP100_PWM);
++
+ 	for (i = 0; i < GM8136_CLK_NUM; i++)
+ 		if (IS_ERR(hws[i]))
+ 			return PTR_ERR(hws[i]);
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 11c302525..16df39ba6 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -190,6 +190,17 @@ config VIDEO_IMX219
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called imx219.
+ 
++config VIDEO_IMX222
++	tristate "Sony IMX222/IMX322/IMX323 sensor support"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  This is a Video4Linux2 sensor driver for the Sony
++	  IMX222/IMX322/IMX323 parallel CMOS camera sensor.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called imx222.
++
+ config VIDEO_IMX258
+ 	tristate "Sony IMX258 sensor support"
+ 	select V4L2_CCI_I2C
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 59e31af45..42140a7bb 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -51,6 +51,7 @@ obj-$(CONFIG_VIDEO_IMX111) += imx111.o
+ obj-$(CONFIG_VIDEO_IMX208) += imx208.o
+ obj-$(CONFIG_VIDEO_IMX214) += imx214.o
+ obj-$(CONFIG_VIDEO_IMX219) += imx219.o
++obj-$(CONFIG_VIDEO_IMX222) += imx222.o
+ obj-$(CONFIG_VIDEO_IMX258) += imx258.o
+ obj-$(CONFIG_VIDEO_IMX274) += imx274.o
+ obj-$(CONFIG_VIDEO_IMX283) += imx283.o
+diff --git a/drivers/media/i2c/imx222.c b/drivers/media/i2c/imx222.c
+new file mode 100644
+index 000000000..18d1ec5c2
+--- /dev/null
++++ b/drivers/media/i2c/imx222.c
+@@ -0,0 +1,370 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * V4L2 subdevice driver for the Sony IMX222 / IMX322 / IMX323 CMOS sensor
++ * (I2C control interface, parallel 12-bit/10-bit Bayer output).
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/regmap.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-subdev.h>
++
++#define IMX222_REG_STANDBY	0x3000
++#define IMX222_REG_MODE_SELECT	0x0100
++#define IMX222_REG_SHS1_H	0x0202
++#define IMX222_REG_SHS1_L	0x0203
++#define IMX222_REG_VMAX_H	0x0340
++#define IMX222_REG_VMAX_L	0x0341
++#define IMX222_REG_HMAX_H	0x0342
++#define IMX222_REG_HMAX_L	0x0343
++#define IMX222_REG_GAIN		0x301e
++#define IMX222_REG_CHIP_ID	0x3117
++
++#define IMX222_CHIP_ID_POR	0x4d
++#define IMX222_CHIP_ID_ACTIVE	0x0d
++
++#define IMX222_WIDTH		1920
++#define IMX222_HEIGHT		1080
++#define IMX222_VMAX_1080P30	0x0465
++#define IMX222_HMAX_1080P30	0x044c
++
++struct imx222_reg {
++	u16 addr;
++	u8 val;
++};
++
++#define IMX222_REG_DELAY	0xffff
++
++/* 1920x1080 @ 30fps parallel Bayer 10-bit init sequence (xclk ~36-37.125 MHz) */
++static const struct imx222_reg imx222_init_1080p[] = {
++	{ 0x3000, 0x31 }, /* standby */
++	{ 0x0100, 0x00 },
++	{ 0x302c, 0x01 },
++	{ 0x304e, 0x00 },
++	{ 0x0008, 0x00 },
++	{ 0x0009, 0x3c },
++	{ 0x0101, 0x00 },
++	{ 0x0104, 0x00 },
++	{ 0x0112, 0x0a }, /* 10-bit output */
++	{ 0x0113, 0x0a },
++	{ 0x0202, 0x00 },
++	{ 0x0203, 0x00 },
++	{ 0x0340, 0x04 }, /* VMAX = 1125 */
++	{ 0x0341, 0x65 },
++	{ 0x0342, 0x04 }, /* HMAX = 1100 */
++	{ 0x0343, 0x4c },
++	{ 0x3001, 0x00 },
++	{ 0x3002, 0x0f }, /* HD 1080p mode */
++	{ 0x3003, 0x4c },
++	{ 0x3004, 0x04 },
++	{ 0x3005, 0x65 },
++	{ 0x3006, 0x04 },
++	{ 0x3007, 0x00 },
++	{ 0x3011, 0x00 },
++	{ 0x3012, 0x80 },
++	{ 0x3016, 0x3c },
++	{ 0x301f, 0x73 },
++	{ 0x3020, 0x3c },
++	{ 0x3021, 0x80 },
++	{ 0x3022, 0x00 },
++	{ 0x3027, 0x20 },
++	{ 0x303f, 0x0a },
++	{ 0x307a, 0x40 },
++	{ 0x307b, 0x02 },
++	{ 0x3098, 0x26 },
++	{ 0x3099, 0x02 },
++	{ 0x309a, 0x4c },
++	{ 0x309b, 0x04 },
++	{ 0x30ce, 0x16 },
++	{ 0x30cf, 0x82 },
++	{ 0x30d0, 0x00 },
++	{ 0x3117, 0x0d },
++	{ IMX222_REG_DELAY, 100 },
++	{ 0x302c, 0x00 }, /* master mode start */
++	{ IMX222_REG_DELAY, 100 },
++	{ 0x3000, 0x30 }, /* standby off */
++	{ 0x0100, 0x01 }, /* stream on */
++};
++
++struct imx222 {
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct regmap *regmap;
++	struct clk *xclk;
++	struct gpio_desc *reset_gpio;
++	struct mutex lock;
++	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *gain;
++	bool streaming;
++};
++
++static const struct regmap_config imx222_regmap_cfg = {
++	.reg_bits = 16,
++	.val_bits = 8,
++	.reg_format_endian = REGMAP_ENDIAN_BIG,
++};
++
++static inline struct imx222 *to_imx222(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct imx222, sd);
++}
++
++static int imx222_write_table(struct imx222 *sensor,
++			      const struct imx222_reg *regs, size_t count)
++{
++	size_t i;
++	int ret;
++
++	for (i = 0; i < count; i++) {
++		if (regs[i].addr == IMX222_REG_DELAY) {
++			msleep(regs[i].val);
++			continue;
++		}
++		ret = regmap_write(sensor->regmap, regs[i].addr, regs[i].val);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int imx222_set_exposure(struct imx222 *sensor, u32 lines)
++{
++	u32 shs = (lines < IMX222_VMAX_1080P30) ?
++		  (IMX222_VMAX_1080P30 - lines) : 1;
++	int ret;
++
++	ret = regmap_write(sensor->regmap, IMX222_REG_SHS1_H, (shs >> 8) & 0xff);
++	if (ret)
++		return ret;
++	return regmap_write(sensor->regmap, IMX222_REG_SHS1_L, shs & 0xff);
++}
++
++static int imx222_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct imx222 *sensor = container_of(ctrl->handler, struct imx222, ctrls);
++
++	if (!sensor->streaming)
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_EXPOSURE:
++		return imx222_set_exposure(sensor, ctrl->val);
++	case V4L2_CID_ANALOGUE_GAIN:
++		return regmap_write(sensor->regmap, IMX222_REG_GAIN, ctrl->val);
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct v4l2_ctrl_ops imx222_ctrl_ops = {
++	.s_ctrl = imx222_s_ctrl,
++};
++
++static int imx222_s_stream(struct v4l2_subdev *sd, int enable)
++{
++	struct imx222 *sensor = to_imx222(sd);
++	int ret = 0;
++
++	mutex_lock(&sensor->lock);
++
++	if (enable == sensor->streaming)
++		goto unlock;
++
++	if (enable) {
++		ret = imx222_write_table(sensor, imx222_init_1080p,
++					 ARRAY_SIZE(imx222_init_1080p));
++		if (ret)
++			goto unlock;
++		sensor->streaming = true;
++		ret = __v4l2_ctrl_handler_setup(&sensor->ctrls);
++		if (ret)
++			sensor->streaming = false;
++	} else {
++		regmap_write(sensor->regmap, IMX222_REG_MODE_SELECT, 0x00);
++		regmap_write(sensor->regmap, IMX222_REG_STANDBY, 0x31);
++		sensor->streaming = false;
++	}
++
++unlock:
++	mutex_unlock(&sensor->lock);
++	return ret;
++}
++
++static int imx222_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *sd_state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++
++	code->code = MEDIA_BUS_FMT_SRGGB10_1X10;
++	return 0;
++}
++
++static int imx222_get_fmt(struct v4l2_subdev *sd,
++			  struct v4l2_subdev_state *sd_state,
++			  struct v4l2_subdev_format *fmt)
++{
++	fmt->format.width = IMX222_WIDTH;
++	fmt->format.height = IMX222_HEIGHT;
++	fmt->format.code = MEDIA_BUS_FMT_SRGGB10_1X10;
++	fmt->format.field = V4L2_FIELD_NONE;
++	fmt->format.colorspace = V4L2_COLORSPACE_RAW;
++	return 0;
++}
++
++static int imx222_set_fmt(struct v4l2_subdev *sd,
++			  const struct v4l2_subdev_client_info *ci,
++			  struct v4l2_subdev_state *sd_state,
++			  struct v4l2_subdev_format *fmt)
++{
++	return imx222_get_fmt(sd, sd_state, fmt);
++}
++
++static const struct v4l2_subdev_video_ops imx222_video_ops = {
++	.s_stream = imx222_s_stream,
++};
++
++static const struct v4l2_subdev_pad_ops imx222_pad_ops = {
++	.enum_mbus_code = imx222_enum_mbus_code,
++	.get_fmt = imx222_get_fmt,
++	.set_fmt = imx222_set_fmt,
++};
++
++static const struct v4l2_subdev_ops imx222_subdev_ops = {
++	.video = &imx222_video_ops,
++	.pad = &imx222_pad_ops,
++};
++
++static int imx222_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct imx222 *sensor;
++	unsigned int chip_id;
++	int ret;
++
++	sensor = devm_kzalloc(dev, sizeof(*sensor), GFP_KERNEL);
++	if (!sensor)
++		return -ENOMEM;
++
++	mutex_init(&sensor->lock);
++
++	sensor->regmap = devm_regmap_init_i2c(client, &imx222_regmap_cfg);
++	if (IS_ERR(sensor->regmap))
++		return dev_err_probe(dev, PTR_ERR(sensor->regmap),
++				     "failed to init regmap\n");
++
++	sensor->xclk = devm_clk_get(dev, NULL);
++	if (IS_ERR(sensor->xclk))
++		return dev_err_probe(dev, PTR_ERR(sensor->xclk),
++				     "failed to get xclk\n");
++
++	sensor->reset_gpio = devm_gpiod_get_optional(dev, "reset",
++						     GPIOD_OUT_HIGH);
++	if (IS_ERR(sensor->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(sensor->reset_gpio),
++				     "failed to get reset gpio\n");
++
++	/* Assert reset, start XCLK, wait 50 ms, deassert reset */
++	if (sensor->reset_gpio)
++		gpiod_set_value_cansleep(sensor->reset_gpio, 1);
++
++	ret = clk_prepare_enable(sensor->xclk);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable xclk\n");
++
++	msleep(50);
++
++	if (sensor->reset_gpio) {
++		gpiod_set_value_cansleep(sensor->reset_gpio, 0);
++		msleep(20);
++	}
++
++	ret = regmap_read(sensor->regmap, IMX222_REG_CHIP_ID, &chip_id);
++	if (ret) {
++		clk_disable_unprepare(sensor->xclk);
++		return dev_err_probe(dev, ret, "failed to read chip ID\n");
++	}
++
++	if (chip_id != IMX222_CHIP_ID_POR && chip_id != IMX222_CHIP_ID_ACTIVE) {
++		clk_disable_unprepare(sensor->xclk);
++		return dev_err_probe(dev, -ENODEV,
++				     "unexpected chip ID 0x%02x\n", chip_id);
++	}
++
++	v4l2_i2c_subdev_init(&sensor->sd, client, &imx222_subdev_ops);
++
++	v4l2_ctrl_handler_init(&sensor->ctrls, 2);
++	sensor->exposure = v4l2_ctrl_new_std(&sensor->ctrls, &imx222_ctrl_ops,
++					     V4L2_CID_EXPOSURE, 1,
++					     IMX222_VMAX_1080P30 - 1, 1, 600);
++	sensor->gain = v4l2_ctrl_new_std(&sensor->ctrls, &imx222_ctrl_ops,
++					 V4L2_CID_ANALOGUE_GAIN, 0, 140, 1, 0);
++	if (sensor->ctrls.error) {
++		ret = sensor->ctrls.error;
++		goto err_ctrl;
++	}
++	sensor->sd.ctrl_handler = &sensor->ctrls;
++
++	sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
++	sensor->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	ret = media_entity_pads_init(&sensor->sd.entity, 1, &sensor->pad);
++	if (ret)
++		goto err_ctrl;
++
++	ret = v4l2_async_register_subdev(&sensor->sd);
++	if (ret)
++		goto err_entity;
++
++	dev_info(dev, "Sony IMX222/IMX323 sensor detected (id=0x%02x, xclk=%lu Hz)\n",
++		 chip_id, clk_get_rate(sensor->xclk));
++
++	return 0;
++
++err_entity:
++	media_entity_cleanup(&sensor->sd.entity);
++err_ctrl:
++	v4l2_ctrl_handler_free(&sensor->ctrls);
++	clk_disable_unprepare(sensor->xclk);
++	return ret;
++}
++
++static void imx222_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct imx222 *sensor = to_imx222(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(&sensor->ctrls);
++	clk_disable_unprepare(sensor->xclk);
++}
++
++static const struct of_device_id imx222_of_match[] = {
++	{ .compatible = "sony,imx222" },
++	{ .compatible = "sony,imx322" },
++	{ .compatible = "sony,imx323" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, imx222_of_match);
++
++static struct i2c_driver imx222_i2c_driver = {
++	.driver = {
++		.name = "imx222",
++		.of_match_table = imx222_of_match,
++	},
++	.probe = imx222_probe,
++	.remove = imx222_remove,
++};
++module_i2c_driver(imx222_i2c_driver);
++
++MODULE_DESCRIPTION("Sony IMX222/IMX322/IMX323 CMOS image sensor driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/pinctrl/pinctrl-gm8136.c b/drivers/pinctrl/pinctrl-gm8136.c
+index 05a3c2d9f..7dfe2a97a 100644
+--- a/drivers/pinctrl/pinctrl-gm8136.c
++++ b/drivers/pinctrl/pinctrl-gm8136.c
+@@ -20,14 +20,31 @@
+ 
+ #define GM8136_PMU_DRIVE0		0x40
+ #define GM8136_PMU_DRIVE1		0x44
++#define GM8136_PMU_CAP0_MUX		0x50
+ #define GM8136_PMU_I2C_MUX		0x54
+ #define GM8136_PMU_UART0_MUX		0x58
+ #define GM8136_PMU_RMII_MUX		0x5c
+ #define GM8136_PMU_SYS_CTRL		0x7c
+ 
+ enum {
++	PIN_EXTCLK,
++	PIN_BAYER_CLK,
++	PIN_BAYER_HS,
++	PIN_BAYER_VS,
++	PIN_BAYER_D11,
++	PIN_BAYER_D10,
++	PIN_GPIO0_7,
++	PIN_GPIO0_8,
++	PIN_GPIO0_10,
++	PIN_GPIO0_11,
++	PIN_GPIO0_12,
++	PIN_GPIO0_13,
+ 	PIN_GPIO0_18,
+ 	PIN_GPIO0_19,
++	PIN_GPIO0_20,
++	PIN_GPIO0_21,
++	PIN_GPIO0_22,
++	PIN_GPIO0_23,
+ 	PIN_GPIO0_24,
+ 	PIN_GPIO0_25,
+ 	PIN_GPIO0_26,
+@@ -51,8 +68,24 @@ enum {
+ };
+ 
+ static const struct pinctrl_pin_desc gm8136_pins[] = {
++	PINCTRL_PIN(PIN_EXTCLK, "EXTCLK"),
++	PINCTRL_PIN(PIN_BAYER_CLK, "BAYER_CLK"),
++	PINCTRL_PIN(PIN_BAYER_HS, "BAYER_HS"),
++	PINCTRL_PIN(PIN_BAYER_VS, "BAYER_VS"),
++	PINCTRL_PIN(PIN_BAYER_D11, "BAYER_D11"),
++	PINCTRL_PIN(PIN_BAYER_D10, "BAYER_D10"),
++	PINCTRL_PIN(PIN_GPIO0_7, "GPIO_0[7]"),
++	PINCTRL_PIN(PIN_GPIO0_8, "GPIO_0[8]"),
++	PINCTRL_PIN(PIN_GPIO0_10, "GPIO_0[10]"),
++	PINCTRL_PIN(PIN_GPIO0_11, "GPIO_0[11]"),
++	PINCTRL_PIN(PIN_GPIO0_12, "GPIO_0[12]"),
++	PINCTRL_PIN(PIN_GPIO0_13, "GPIO_0[13]"),
+ 	PINCTRL_PIN(PIN_GPIO0_18, "GPIO_0[18]"),
+ 	PINCTRL_PIN(PIN_GPIO0_19, "GPIO_0[19]"),
++	PINCTRL_PIN(PIN_GPIO0_20, "GPIO_0[20]"),
++	PINCTRL_PIN(PIN_GPIO0_21, "GPIO_0[21]"),
++	PINCTRL_PIN(PIN_GPIO0_22, "GPIO_0[22]"),
++	PINCTRL_PIN(PIN_GPIO0_23, "GPIO_0[23]"),
+ 	PINCTRL_PIN(PIN_GPIO0_24, "GPIO_0[24]"),
+ 	PINCTRL_PIN(PIN_GPIO0_25, "GPIO_0[25]"),
+ 	PINCTRL_PIN(PIN_GPIO0_26, "GPIO_0[26]"),
+@@ -75,6 +108,18 @@ static const struct pinctrl_pin_desc gm8136_pins[] = {
+ 	PINCTRL_PIN(PIN_GPIO1_17, "GPIO_1[17]"),
+ };
+ 
++static const unsigned int extclk_pins[] = {
++	PIN_EXTCLK,
++};
++
++static const unsigned int bayer0_pins[] = {
++	PIN_BAYER_CLK, PIN_BAYER_HS, PIN_BAYER_VS,
++	PIN_BAYER_D11, PIN_BAYER_D10,
++	PIN_GPIO0_7, PIN_GPIO0_8, PIN_GPIO0_20, PIN_GPIO0_21,
++	PIN_GPIO0_22, PIN_GPIO0_23,
++	PIN_GPIO0_10, PIN_GPIO0_11, PIN_GPIO0_12, PIN_GPIO0_13,
++};
++
+ static const unsigned int i2c0_pins[] = {
+ 	PIN_GPIO0_18, PIN_GPIO0_19,
+ };
+@@ -101,6 +146,9 @@ struct gm8136_pin_group {
+ 	u32 mux_reg;
+ 	u32 mux_mask;
+ 	u32 mux_value;
++	u32 mux_reg2;
++	u32 mux_mask2;
++	u32 mux_value2;
+ 	u32 sys_mask;
+ 	u32 sys_value;
+ 	u32 drive_reg;
+@@ -110,6 +158,29 @@ struct gm8136_pin_group {
+ };
+ 
+ static const struct gm8136_pin_group gm8136_groups[] = {
++	{
++		.name = "extclkgrp",
++		.pins = extclk_pins,
++		.num_pins = ARRAY_SIZE(extclk_pins),
++		.mux_reg = GM8136_PMU_CAP0_MUX,
++		.mux_mask = GENMASK(13, 12),
++		.mux_value = 1U << 12,
++		.drive_reg = GM8136_PMU_DRIVE0,
++		.drive_mask = GENMASK(21, 20),
++		.drive_min_ma = 4,
++		.drive_step_ma = 4,
++	},
++	{
++		.name = "bayer0grp",
++		.pins = bayer0_pins,
++		.num_pins = ARRAY_SIZE(bayer0_pins),
++		.mux_reg = GM8136_PMU_CAP0_MUX,
++		.mux_mask = 0xffffc000,
++		.mux_value = 0xaaaa8000,
++		.mux_reg2 = GM8136_PMU_I2C_MUX,
++		.mux_mask2 = 0x00003fcf,
++		.mux_value2 = 0x00002a8a,
++	},
+ 	{
+ 		.name = "i2c0grp",
+ 		.pins = i2c0_pins,
+@@ -173,12 +244,16 @@ struct gm8136_pmx_func {
+ 	unsigned int num_groups;
+ };
+ 
++static const char * const extclkgrps[] = { "extclkgrp" };
++static const char * const bayer0grps[] = { "bayer0grp" };
+ static const char * const i2c0grps[] = { "i2c0grp" };
+ static const char * const uart0grps[] = { "uart0grp" };
+ static const char * const sd0grps[] = { "sd0grp" };
+ static const char * const rmii0grps[] = { "rmii0grp" };
+ 
+ static const struct gm8136_pmx_func gm8136_functions[] = {
++	{ "extclk", extclkgrps, ARRAY_SIZE(extclkgrps) },
++	{ "bayer0", bayer0grps, ARRAY_SIZE(bayer0grps) },
+ 	{ "i2c0", i2c0grps, ARRAY_SIZE(i2c0grps) },
+ 	{ "uart0", uart0grps, ARRAY_SIZE(uart0grps) },
+ 	{ "sd0", sd0grps, ARRAY_SIZE(sd0grps) },
+@@ -229,6 +304,13 @@ static int gm8136_pmx_set_mux(struct pinctrl_dev *pctldev,
+ 			return ret;
+ 	}
+ 
++	if (grp->mux_mask2) {
++		ret = regmap_update_bits(pmx->map, grp->mux_reg2,
++					 grp->mux_mask2, grp->mux_value2);
++		if (ret)
++			return ret;
++	}
++
+ 	return regmap_update_bits(pmx->map, grp->mux_reg, grp->mux_mask,
+ 				  grp->mux_value);
+ }
+diff --git a/include/dt-bindings/clock/grainmedia,gm8136-pmu.h b/include/dt-bindings/clock/grainmedia,gm8136-pmu.h
+index 97f4e8611..9b315393c 100644
+--- a/include/dt-bindings/clock/grainmedia,gm8136-pmu.h
++++ b/include/dt-bindings/clock/grainmedia,gm8136-pmu.h
+@@ -22,5 +22,13 @@
+ #define GM8136_CLK_SSP0		17
+ #define GM8136_CLK_ADDA_MCLK	18
+ #define GM8136_CLK_ADDA_APB	19
++#define GM8136_CLK_EXTCLK	20
++#define GM8136_CLK_ISP_AXI	21
++#define GM8136_CLK_ISP_AHB	22
++#define GM8136_CLK_ISP_PIX	23
++#define GM8136_CLK_ISP_CORE	24
++#define GM8136_CLK_VCAP_AXI	25
++#define GM8136_CLK_MCP100	26
++#define GM8136_CLK_MCP100_CORE	27
+ 
+ #endif /* _DT_BINDINGS_CLOCK_GRAINMEDIA_GM8136_PMU_H */
+diff --git a/include/dt-bindings/reset/grainmedia,gm8136-pmu.h b/include/dt-bindings/reset/grainmedia,gm8136-pmu.h
+index b8a7dcd87..7804c5646 100644
+--- a/include/dt-bindings/reset/grainmedia,gm8136-pmu.h
++++ b/include/dt-bindings/reset/grainmedia,gm8136-pmu.h
+@@ -8,5 +8,7 @@
+ #define GM8136_RESET_SUBLVDS	3
+ #define GM8136_RESET_DPHY	4
+ #define GM8136_RESET_CSIRX	5
++#define GM8136_RESET_VCAP	6
++#define GM8136_RESET_ISP	7
+ 
+ #endif /* _DT_BINDINGS_RESET_GRAINMEDIA_GM8136_PMU_H */

@@ -1,0 +1,246 @@
+From 76c684f7339563b4d003d1416ebb4cb4597d2102 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:44:07 +0100
+Subject: [PATCH 23/42] rtc: add Faraday FTRTC011 RTC driver
+
+The FTRTC011 only has second, minute, hour and day counters read through
+separate registers.  New values are written to WSEC/WMIN/WHOUR/WDAY and
+loaded with COUNTER_LOAD.  The driver enables the clock without clearing
+it, reports an unset counter as an invalid time and lets the load
+complete on the next RTC clock edge.
+
+On the TriVision camera the 32.768 kHz reference is derived from PLL3
+through the ADDA divider, so the internal RTC does not keep time across
+power loss; the external ISL1208 is rtc0 and provides the system time.
+
+Tested on a TriVision camera: both RTCs register and hwclock -w/-r works on
+both.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ MAINTAINERS                |   1 +
+ drivers/rtc/Kconfig        |  10 +++
+ drivers/rtc/Makefile       |   1 +
+ drivers/rtc/rtc-ftrtc011.c | 167 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 179 insertions(+)
+ create mode 100644 drivers/rtc/rtc-ftrtc011.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index e26385513..ccb5cfe05 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -11549,6 +11549,7 @@ F:	drivers/i2c/busses/i2c-ftiic010.c
+ F:	drivers/irqchip/irq-ftintc030.c
+ F:	drivers/phy/phy-gm8136-usb.c
+ F:	drivers/pinctrl/pinctrl-gm8136.c
++F:	drivers/rtc/rtc-ftrtc011.c
+ F:	include/dt-bindings/clock/grainmedia,gm8136-pmu.h
+ F:	include/dt-bindings/reset/grainmedia,gm8136-pmu.h
+ 
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index 73ec9230e..5d075c1a3 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -1770,6 +1770,16 @@ config RTC_DRV_FTRTC010
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called rtc-ftrtc010.
+ 
++config RTC_DRV_FTRTC011
++	tristate "Faraday FTRTC011 RTC"
++	depends on HAS_IOMEM && (ARCH_GM8136 || COMPILE_TEST)
++	help
++	  If you say Y here you will get support for the Faraday
++	  FTRTC011 RTC found on Grain Media GM8136 SoCs.
++
++	  This driver can also be built as a module. If so, the module
++	  will be called rtc-ftrtc011.
++
+ config RTC_DRV_PS3
+ 	tristate "PS3 RTC"
+ 	depends on PPC_PS3
+diff --git a/drivers/rtc/Makefile b/drivers/rtc/Makefile
+index 46f1a0fc2..9e32b52d5 100644
+--- a/drivers/rtc/Makefile
++++ b/drivers/rtc/Makefile
+@@ -72,6 +72,7 @@ obj-$(CONFIG_RTC_DRV_EP93XX)	+= rtc-ep93xx.o
+ obj-$(CONFIG_RTC_DRV_FM3130)	+= rtc-fm3130.o
+ obj-$(CONFIG_RTC_DRV_FSL_FTM_ALARM)	+= rtc-fsl-ftm-alarm.o
+ obj-$(CONFIG_RTC_DRV_FTRTC010)	+= rtc-ftrtc010.o
++obj-$(CONFIG_RTC_DRV_FTRTC011)	+= rtc-ftrtc011.o
+ obj-$(CONFIG_RTC_DRV_GENERIC)	+= rtc-generic.o
+ obj-$(CONFIG_RTC_DRV_GOLDFISH)	+= rtc-goldfish.o
+ obj-$(CONFIG_RTC_DRV_HID_SENSOR_TIME) += rtc-hid-sensor-time.o
+diff --git a/drivers/rtc/rtc-ftrtc011.c b/drivers/rtc/rtc-ftrtc011.c
+new file mode 100644
+index 000000000..d8df8725e
+--- /dev/null
++++ b/drivers/rtc/rtc-ftrtc011.c
+@@ -0,0 +1,167 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Faraday FTRTC011 real time clock, as found on Grain Media GM8136 SoCs.
++ */
++
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/rtc.h>
++
++#define FTRTC011_SEC			0x00
++#define FTRTC011_MIN			0x04
++#define FTRTC011_HOUR			0x08
++#define FTRTC011_DAY			0x0c
++#define FTRTC011_CR			0x20
++#define FTRTC011_WSEC			0x24
++#define FTRTC011_WMIN			0x28
++#define FTRTC011_WHOUR			0x2c
++#define FTRTC011_WDAY			0x30
++#define FTRTC011_INTR_STATE		0x34
++#define FTRTC011_RWSTATUS		0x40
++
++#define FTRTC011_CR_ENABLE		BIT(0)
++#define FTRTC011_CR_COUNTER_LOAD	BIT(6)
++#define FTRTC011_CR_REFRESH		BIT(7)
++
++#define FTRTC011_RWSTATUS_BUSY		BIT(8)
++
++struct ftrtc011 {
++	void __iomem *base;
++	struct clk *clk;
++};
++
++static int ftrtc011_read_time(struct device *dev, struct rtc_time *tm)
++{
++	struct ftrtc011 *rtc = dev_get_drvdata(dev);
++	u32 sec, min, hour, day;
++	u64 time;
++	int i;
++
++	for (i = 0; i < 3; i++) {
++		sec = readl(rtc->base + FTRTC011_SEC);
++		min = readl(rtc->base + FTRTC011_MIN);
++		hour = readl(rtc->base + FTRTC011_HOUR);
++		day = readl(rtc->base + FTRTC011_DAY);
++		if (readl(rtc->base + FTRTC011_SEC) == sec)
++			break;
++	}
++	if (i == 3)
++		return -EIO;
++
++	time = (u64)day * 86400 + hour * 3600 + min * 60 + sec;
++	rtc_time64_to_tm(time, tm);
++	if (tm->tm_year + 1900 < 2000)
++		return -EINVAL;
++
++	return 0;
++}
++
++static int ftrtc011_set_time(struct device *dev, struct rtc_time *tm)
++{
++	struct ftrtc011 *rtc = dev_get_drvdata(dev);
++	u64 time = rtc_tm_to_time64(tm);
++	u64 minutes, hours, days;
++	struct rtc_time now;
++	u32 sec, min, hour;
++	u32 cr;
++	int ret;
++
++	minutes = div_u64_rem(time, 60, &sec);
++	hours = div_u64_rem(minutes, 60, &min);
++	days = div_u64_rem(hours, 24, &hour);
++	if (days > U32_MAX)
++		return -EINVAL;
++
++	writel(sec, rtc->base + FTRTC011_WSEC);
++	writel(min, rtc->base + FTRTC011_WMIN);
++	writel(hour, rtc->base + FTRTC011_WHOUR);
++	writel(days, rtc->base + FTRTC011_WDAY);
++
++	/* COUNTER_LOAD clears itself. */
++	cr = readl(rtc->base + FTRTC011_CR);
++	cr |= FTRTC011_CR_ENABLE | FTRTC011_CR_COUNTER_LOAD;
++	writel(cr, rtc->base + FTRTC011_CR);
++
++	/* The counters take up to a second to load, reads fail until then. */
++	return read_poll_timeout(ftrtc011_read_time, ret,
++				 !ret && abs(rtc_tm_to_time64(&now) -
++					     rtc_tm_to_time64(tm)) <= 2,
++				 10000, 2000000, false, dev, &now);
++}
++
++static const struct rtc_class_ops ftrtc011_ops = {
++	.read_time = ftrtc011_read_time,
++	.set_time = ftrtc011_set_time,
++};
++
++static int ftrtc011_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ftrtc011 *rtc;
++	struct rtc_device *rtc_dev;
++	u32 val;
++	int ret;
++
++	rtc = devm_kzalloc(dev, sizeof(*rtc), GFP_KERNEL);
++	if (!rtc)
++		return -ENOMEM;
++
++	rtc->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(rtc->base))
++		return PTR_ERR(rtc->base);
++
++	rtc->clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(rtc->clk))
++		return dev_err_probe(dev, PTR_ERR(rtc->clk),
++				     "failed to get clock\n");
++
++	platform_set_drvdata(pdev, rtc);
++
++	ret = readl_poll_timeout(rtc->base + FTRTC011_RWSTATUS, val,
++				 !(val & FTRTC011_RWSTATUS_BUSY), 10000,
++				 500000);
++	if (ret)
++		return dev_err_probe(dev, ret, "RTC refresh still busy\n");
++
++	writel(GENMASK(4, 0), rtc->base + FTRTC011_INTR_STATE);
++	writel(FTRTC011_CR_ENABLE | FTRTC011_CR_REFRESH,
++	       rtc->base + FTRTC011_CR);
++
++	rtc_dev = devm_rtc_allocate_device(dev);
++	if (IS_ERR(rtc_dev))
++		return PTR_ERR(rtc_dev);
++
++	rtc_dev->ops = &ftrtc011_ops;
++	rtc_dev->range_min = RTC_TIMESTAMP_BEGIN_2000;
++	rtc_dev->range_max = RTC_TIMESTAMP_END_9999;
++
++	ret = devm_rtc_register_device(rtc_dev);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static const struct of_device_id ftrtc011_of_match[] = {
++	{ .compatible = "faraday,ftrtc011" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ftrtc011_of_match);
++
++static struct platform_driver ftrtc011_driver = {
++	.driver = {
++		.name = "ftrtc011",
++		.of_match_table = ftrtc011_of_match,
++	},
++	.probe = ftrtc011_probe,
++};
++module_platform_driver(ftrtc011_driver);
++
++MODULE_AUTHOR("Wadim Mueller <wafgo01@gmail.com>");
++MODULE_DESCRIPTION("Faraday FTRTC011 RTC");
++MODULE_LICENSE("GPL");

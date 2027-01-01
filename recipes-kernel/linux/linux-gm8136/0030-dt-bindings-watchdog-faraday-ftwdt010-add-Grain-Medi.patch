@@ -1,0 +1,28 @@
+From 84b8ac01fba7c456c83aaa2cb3958bd7fa43fe7d Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Fri, 18 Dec 2026 12:16:03 +0100
+Subject: [PATCH 30/42] dt-bindings: watchdog: faraday,ftwdt010: add Grain
+ Media GM8136
+
+The Grain Media GM8136 camera SoC has a FTWDT010 watchdog.  The existing
+driver works with it; tested on a TriVision camera, where a timeout
+resets the board.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ Documentation/devicetree/bindings/watchdog/faraday,ftwdt010.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/watchdog/faraday,ftwdt010.yaml b/Documentation/devicetree/bindings/watchdog/faraday,ftwdt010.yaml
+index 3eb35f325..3976f42ca 100644
+--- a/Documentation/devicetree/bindings/watchdog/faraday,ftwdt010.yaml
++++ b/Documentation/devicetree/bindings/watchdog/faraday,ftwdt010.yaml
+@@ -24,6 +24,7 @@ properties:
+       - items:
+           - enum:
+               - cortina,gemini-watchdog
++              - grainmedia,gm8136-watchdog
+               - moxa,moxart-watchdog
+           - const: faraday,ftwdt010
+ 

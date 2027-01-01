@@ -1,0 +1,1013 @@
+From df859b8f3f7eb77773f2a6f8b18e57dad635758f Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:43:31 +0100
+Subject: [PATCH 14/42] clk: add Grain Media GM8136 PMU clock and reset driver
+
+The GM8136 PMU gates the peripheral clocks, derives UART, RMII, SPI, SDC
+and RTC clocks from the PLLs and holds the software reset register.
+
+The PLLs and the bus clocks are registered early because the FTTMR010
+timer needs its PCLK; the other clocks and the resets come from the
+platform driver.  The driver registers the PMU regmap with syscon itself,
+because syscon would attach the crystal clock to it.  Pin mux and drive
+strength are handled by the pin controller driver.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ MAINTAINERS              |   1 +
+ drivers/clk/Kconfig      |  13 +
+ drivers/clk/Makefile     |   1 +
+ drivers/clk/clk-gm8136.c | 935 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 950 insertions(+)
+ create mode 100644 drivers/clk/clk-gm8136.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 24740e1da..37872d2ca 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -11542,6 +11542,7 @@ F:	Documentation/devicetree/bindings/phy/grainmedia,gm8136-usb-phy.yaml
+ F:	Documentation/devicetree/bindings/pinctrl/grainmedia,gm8136-pinctrl.yaml
+ F:	arch/arm/boot/dts/grainmedia/
+ F:	arch/arm/mach-grainmedia/
++F:	drivers/clk/clk-gm8136.c
+ F:	drivers/irqchip/irq-ftintc030.c
+ F:	include/dt-bindings/clock/grainmedia,gm8136-pmu.h
+ F:	include/dt-bindings/reset/grainmedia,gm8136-pmu.h
+diff --git a/drivers/clk/Kconfig b/drivers/clk/Kconfig
+index 37a8e35d4..1c17ea5b4 100644
+--- a/drivers/clk/Kconfig
++++ b/drivers/clk/Kconfig
+@@ -275,6 +275,19 @@ config COMMON_CLK_GEMINI
+ 	  This driver supports the SoC clocks on the Cortina Systems Gemini
+ 	  platform, also known as SL3516 or CS3516.
+ 
++config COMMON_CLK_GM8136
++	bool "Clock driver for Grain Media GM8136 SoC"
++	depends on ARCH_GM8136 || COMPILE_TEST
++	default ARCH_GM8136
++	depends on HAS_IOMEM
++	select MFD_SYSCON
++	select RESET_CONTROLLER
++	help
++	  This driver supports the PMU clocks and resets on the Grain Media
++	  GM8136 and GM8136S SoCs.  It provides the peripheral clock
++	  gates, the PLL derived UART, RMII, SPI, SDC and RTC clocks and
++	  the software resets, and is required to boot the SoC.
++
+ config COMMON_CLK_LAN966X
+ 	tristate "Generic Clock Controller driver for LAN966X SoC"
+ 	depends on HAS_IOMEM
+diff --git a/drivers/clk/Makefile b/drivers/clk/Makefile
+index 52d138d4f..93eaeff2e 100644
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -74,6 +74,7 @@ obj-$(CONFIG_COMMON_CLK_FIXED_MMIO)	+= clk-fixed-mmio.o
+ obj-$(CONFIG_COMMON_CLK_FSL_FLEXSPI)	+= clk-fsl-flexspi.o
+ obj-$(CONFIG_COMMON_CLK_FSL_SAI)	+= clk-fsl-sai.o
+ obj-$(CONFIG_COMMON_CLK_GEMINI)		+= clk-gemini.o
++obj-$(CONFIG_COMMON_CLK_GM8136)		+= clk-gm8136.o
+ obj-$(CONFIG_ARCH_HIGHBANK)		+= clk-highbank.o
+ obj-$(CONFIG_CLK_HSDK)			+= clk-hsdk-pll.o
+ obj-$(CONFIG_COMMON_CLK_K210)		+= clk-k210.o
+diff --git a/drivers/clk/clk-gm8136.c b/drivers/clk/clk-gm8136.c
+new file mode 100644
+index 000000000..576c42e17
+--- /dev/null
++++ b/drivers/clk/clk-gm8136.c
+@@ -0,0 +1,935 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Clock and reset driver for the Grain Media GM8136 / GM8136S SoC.
++ *
++ * The PMU is a system controller with clock gates, PLL and divider
++ * registers, a software reset register and the pin control registers.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk-provider.h>
++#include <linux/mfd/syscon.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/reset-controller.h>
++#include <linux/slab.h>
++
++#include <dt-bindings/clock/grainmedia,gm8136-pmu.h>
++#include <dt-bindings/reset/grainmedia,gm8136-pmu.h>
++
++#define GM8136_PMU_CLK_SEL		0x28
++#define GM8136_PMU_PLL1_CTRL		0x30
++#define GM8136_PMU_PLL2_CTRL		0x34
++#define GM8136_PMU_SPI_DIV		0x6c
++#define GM8136_PMU_DIV_CTRL		0x70
++#define GM8136_PMU_ADDA_DIV		0x74
++#define GM8136_PMU_IP_RESET		0xa0
++#define GM8136_PMU_HC_CLK_OFF		0xac
++#define GM8136_PMU_AXI_CLK_OFF		0xb0
++#define GM8136_PMU_AHB_CLK_OFF		0xb4
++#define GM8136_PMU_APB_CLK_OFF0		0xb8
++
++#define GM8136_PMU_RTC_CLK_SEL_BIT	BIT(0)
++
++#define GM8136_PMU_AXI_INTC_BIT		BIT(8)
++#define GM8136_PMU_ADDA_MCLK_BIT	BIT(2)
++#define GM8136_PMU_SARADC_BIT		BIT(3)
++#define GM8136_PMU_RMII_CKO_BIT		BIT(5)
++#define GM8136_PMU_USB_PHY_BIT		BIT(0)
++#define GM8136_PMU_RMII_MAC_BIT		BIT(11)
++#define GM8136_PMU_USB_BIT		BIT(9)
++#define GM8136_PMU_SPI_BIT		BIT(15)
++#define GM8136_PMU_SDC_BIT		BIT(14)
++#define GM8136_PMU_UART0_BIT		BIT(0)
++#define GM8136_PMU_SSP0_BIT		BIT(4)
++#define GM8136_PMU_ADDA_APB_BIT		BIT(6)
++#define GM8136_PMU_I2C_BIT		BIT(7)
++#define GM8136_PMU_SARADC_APB_BIT	BIT(8)
++#define GM8136_PMU_GPIO0_BIT		BIT(16)
++#define GM8136_PMU_GPIO1_BIT		BIT(17)
++#define GM8136_PMU_RTC_BIT		BIT(14)
++#define GM8136_PMU_WDT_BIT		BIT(10)
++#define GM8136_PMU_TIMER0_BIT		BIT(11)
++#define GM8136_PMU_TIMER1_BIT		BIT(12)
++#define GM8136_PMU_TIMER2_BIT		BIT(13)
++
++#define GM8136_CLK_NUM			20
++
++static const unsigned int gm8136_reset_bits[] = {
++	[GM8136_RESET_MAC]	= 18,
++	[GM8136_RESET_AES]	= 17,
++	[GM8136_RESET_MCP]	= 16,
++	[GM8136_RESET_SUBLVDS]	= 23,
++	[GM8136_RESET_DPHY]	= 24,
++	[GM8136_RESET_CSIRX]	= 25,
++};
++
++struct gm8136_gate {
++	struct clk_hw hw;
++	struct regmap *map;
++	u32 reg;
++	u8 bit;
++};
++
++struct gm8136_rtc_clk {
++	struct clk_hw hw;
++	struct regmap *map;
++};
++
++struct gm8136_reset {
++	struct regmap *map;
++	struct reset_controller_dev rcdev;
++};
++
++struct gm8136_pll {
++	struct clk_hw hw;
++	struct regmap *map;
++	u32 reg;
++	u8 n_shift;
++	u8 m_shift;
++	bool frange;
++};
++
++struct gm8136_mux {
++	struct clk_hw hw;
++	struct regmap *map;
++	const u32 *table;
++	u32 reg;
++	u8 shift;
++	u8 width;
++};
++
++struct gm8136_div {
++	struct clk_hw hw;
++	struct regmap *map;
++	u32 reg;
++	u8 shift;
++	u8 width;
++};
++
++/* dev is NULL for the clocks registered from CLK_OF_DECLARE. */
++struct gm8136_clk_ctx {
++	struct device *dev;
++	struct device_node *np;
++	struct regmap *map;
++};
++
++static struct clk_hw_onecell_data *gm8136_clk_data;
++static struct clk_hw *gm8136_pll[3], *gm8136_ahb, *gm8136_apb;
++
++static inline struct gm8136_pll *to_gm8136_pll(struct clk_hw *hw)
++{
++	return container_of(hw, struct gm8136_pll, hw);
++}
++
++static unsigned long gm8136_pll_recalc_rate(struct clk_hw *hw,
++					    unsigned long parent_rate)
++{
++	struct gm8136_pll *pll = to_gm8136_pll(hw);
++	unsigned int n, m;
++	u64 rate;
++	u32 val;
++
++	regmap_read(pll->map, pll->reg, &val);
++	n = (val >> pll->n_shift) & GENMASK(6, 0);
++	m = (val >> pll->m_shift) & GENMASK(4, 0);
++	if (!m)
++		return 0;
++
++	rate = div_u64((u64)parent_rate * n, m);
++	if (pll->frange)
++		rate >>= 3 - FIELD_GET(GENMASK(3, 2), val);
++
++	return rate;
++}
++
++static const struct clk_ops gm8136_pll_ops = {
++	.recalc_rate = gm8136_pll_recalc_rate,
++};
++
++static inline struct gm8136_mux *to_gm8136_mux(struct clk_hw *hw)
++{
++	return container_of(hw, struct gm8136_mux, hw);
++}
++
++static u8 gm8136_mux_get_parent(struct clk_hw *hw)
++{
++	struct gm8136_mux *mux = to_gm8136_mux(hw);
++	u32 val;
++
++	regmap_read(mux->map, mux->reg, &val);
++	val = (val >> mux->shift) & GENMASK(mux->width - 1, 0);
++
++	return clk_mux_val_to_index(hw, mux->table, 0, val);
++}
++
++static int gm8136_mux_set_parent(struct clk_hw *hw, u8 index)
++{
++	struct gm8136_mux *mux = to_gm8136_mux(hw);
++	u32 val = clk_mux_index_to_val(mux->table, 0, index);
++
++	return regmap_update_bits(mux->map, mux->reg,
++				  GENMASK(mux->width - 1, 0) << mux->shift,
++				  val << mux->shift);
++}
++
++static const struct clk_ops gm8136_mux_ops = {
++	.get_parent = gm8136_mux_get_parent,
++	.set_parent = gm8136_mux_set_parent,
++	.determine_rate = __clk_mux_determine_rate,
++};
++
++static inline struct gm8136_div *to_gm8136_div(struct clk_hw *hw)
++{
++	return container_of(hw, struct gm8136_div, hw);
++}
++
++static unsigned long gm8136_div_recalc_rate(struct clk_hw *hw,
++					    unsigned long parent_rate)
++{
++	struct gm8136_div *div = to_gm8136_div(hw);
++	u32 val;
++
++	regmap_read(div->map, div->reg, &val);
++	val = (val >> div->shift) & GENMASK(div->width - 1, 0);
++
++	return divider_recalc_rate(hw, parent_rate, val, NULL, 0, div->width);
++}
++
++static int gm8136_div_determine_rate(struct clk_hw *hw,
++				     struct clk_rate_request *req)
++{
++	struct gm8136_div *div = to_gm8136_div(hw);
++
++	return divider_determine_rate(hw, req, NULL, div->width, 0);
++}
++
++static int gm8136_div_set_rate(struct clk_hw *hw, unsigned long rate,
++			       unsigned long parent_rate)
++{
++	struct gm8136_div *div = to_gm8136_div(hw);
++	int val;
++
++	val = divider_get_val(rate, parent_rate, NULL, div->width, 0);
++	if (val < 0)
++		return val;
++
++	return regmap_update_bits(div->map, div->reg,
++				  GENMASK(div->width - 1, 0) << div->shift,
++				  val << div->shift);
++}
++
++static const struct clk_ops gm8136_div_ops = {
++	.recalc_rate = gm8136_div_recalc_rate,
++	.determine_rate = gm8136_div_determine_rate,
++	.set_rate = gm8136_div_set_rate,
++};
++
++static const struct clk_ops gm8136_div_ro_ops = {
++	.recalc_rate = gm8136_div_recalc_rate,
++};
++
++static void *gm8136_alloc(const struct gm8136_clk_ctx *ctx, size_t size)
++{
++	if (ctx->dev)
++		return devm_kzalloc(ctx->dev, size, GFP_KERNEL);
++
++	return kzalloc(size, GFP_KERNEL);
++}
++
++static struct clk_hw *gm8136_register(const struct gm8136_clk_ctx *ctx,
++				      void *priv, struct clk_hw *hw,
++				      const char *name,
++				      const struct clk_ops *ops,
++				      const struct clk_parent_data *parents,
++				      u8 num_parents, unsigned long flags)
++{
++	struct clk_init_data init = {
++		.name = name,
++		.ops = ops,
++		.flags = flags,
++		.parent_data = parents,
++		.num_parents = num_parents,
++	};
++	int ret;
++
++	hw->init = &init;
++	if (ctx->dev) {
++		ret = devm_clk_hw_register(ctx->dev, hw);
++	} else {
++		ret = of_clk_hw_register(ctx->np, hw);
++		if (ret)
++			kfree(priv);
++	}
++
++	return ret ? ERR_PTR(ret) : hw;
++}
++
++static struct clk_hw *gm8136_register_pll(const struct gm8136_clk_ctx *ctx,
++					  const char *name, u32 reg,
++					  u8 n_shift, u8 m_shift, bool frange)
++{
++	const struct clk_parent_data parent = { .fw_name = "xtal" };
++	struct gm8136_pll *pll;
++
++	pll = gm8136_alloc(ctx, sizeof(*pll));
++	if (!pll)
++		return ERR_PTR(-ENOMEM);
++
++	pll->map = ctx->map;
++	pll->reg = reg;
++	pll->n_shift = n_shift;
++	pll->m_shift = m_shift;
++	pll->frange = frange;
++
++	return gm8136_register(ctx, pll, &pll->hw, name, &gm8136_pll_ops,
++			       &parent, 1, 0);
++}
++
++static struct clk_hw *gm8136_register_mux(const struct gm8136_clk_ctx *ctx,
++					  const char *name,
++					  const struct clk_parent_data *parents,
++					  u8 num_parents, const u32 *table,
++					  u32 reg, u8 shift, u8 width)
++{
++	struct gm8136_mux *mux;
++
++	mux = gm8136_alloc(ctx, sizeof(*mux));
++	if (!mux)
++		return ERR_PTR(-ENOMEM);
++
++	mux->map = ctx->map;
++	mux->table = table;
++	mux->reg = reg;
++	mux->shift = shift;
++	mux->width = width;
++
++	return gm8136_register(ctx, mux, &mux->hw, name, &gm8136_mux_ops,
++			       parents, num_parents, 0);
++}
++
++static struct clk_hw *gm8136_register_div_pdata(const struct gm8136_clk_ctx *ctx,
++						const char *name,
++						const struct clk_parent_data *pdata,
++						u32 reg, u8 shift, u8 width,
++						bool read_only)
++{
++	struct gm8136_div *div;
++
++	div = gm8136_alloc(ctx, sizeof(*div));
++	if (!div)
++		return ERR_PTR(-ENOMEM);
++
++	div->map = ctx->map;
++	div->reg = reg;
++	div->shift = shift;
++	div->width = width;
++
++	if (read_only)
++		return gm8136_register(ctx, div, &div->hw, name,
++				       &gm8136_div_ro_ops, pdata, 1, 0);
++
++	return gm8136_register(ctx, div, &div->hw, name, &gm8136_div_ops,
++			       pdata, 1, CLK_SET_RATE_PARENT);
++}
++
++static struct clk_hw *gm8136_register_div(const struct gm8136_clk_ctx *ctx,
++					  const char *name,
++					  struct clk_hw *parent, u32 reg,
++					  u8 shift, u8 width, bool read_only)
++{
++	const struct clk_parent_data pdata = { .hw = parent };
++
++	return gm8136_register_div_pdata(ctx, name, &pdata, reg, shift, width,
++					 read_only);
++}
++
++static struct clk_hw *
++gm8136_register_div_fixed(const struct gm8136_clk_ctx *ctx, const char *name,
++			  struct clk_hw *parent, unsigned long flags,
++			  unsigned int div)
++{
++	struct device *dev = ctx->dev;
++
++	if (dev)
++		return devm_clk_hw_register_fixed_factor_parent_hw(dev, name,
++								   parent,
++								   flags, 1,
++								   div);
++
++	return clk_hw_register_fixed_factor_parent_hw(NULL, name, parent,
++						      flags, 1, div);
++}
++
++static inline struct gm8136_gate *to_gm8136_gate(struct clk_hw *hw)
++{
++	return container_of(hw, struct gm8136_gate, hw);
++}
++
++static int gm8136_gate_enable(struct clk_hw *hw)
++{
++	struct gm8136_gate *gate = to_gm8136_gate(hw);
++
++	return regmap_update_bits(gate->map, gate->reg, BIT(gate->bit), 0);
++}
++
++static void gm8136_gate_disable(struct clk_hw *hw)
++{
++	struct gm8136_gate *gate = to_gm8136_gate(hw);
++
++	regmap_update_bits(gate->map, gate->reg, BIT(gate->bit),
++			   BIT(gate->bit));
++}
++
++static int gm8136_gate_is_enabled(struct clk_hw *hw)
++{
++	struct gm8136_gate *gate = to_gm8136_gate(hw);
++	u32 val;
++
++	regmap_read(gate->map, gate->reg, &val);
++
++	return !(val & BIT(gate->bit));
++}
++
++static const struct clk_ops gm8136_gate_ops = {
++	.enable = gm8136_gate_enable,
++	.disable = gm8136_gate_disable,
++	.is_enabled = gm8136_gate_is_enabled,
++};
++
++static struct clk_hw *gm8136_register_gate(const struct gm8136_clk_ctx *ctx,
++					   const char *name,
++					   struct clk_hw *parent,
++					   unsigned long flags,
++					   u32 reg, u32 mask)
++{
++	const struct clk_parent_data pdata = { .hw = parent };
++	struct gm8136_gate *gate;
++
++	gate = gm8136_alloc(ctx, sizeof(*gate));
++	if (!gate)
++		return ERR_PTR(-ENOMEM);
++
++	gate->map = ctx->map;
++	gate->reg = reg;
++	gate->bit = ffs(mask) - 1;
++
++	return gm8136_register(ctx, gate, &gate->hw, name, &gm8136_gate_ops,
++			       &pdata, 1, flags);
++}
++
++static inline struct gm8136_rtc_clk *to_gm8136_rtc_clk(struct clk_hw *hw)
++{
++	return container_of(hw, struct gm8136_rtc_clk, hw);
++}
++
++static u8 gm8136_rtc_get_parent(struct clk_hw *hw)
++{
++	struct gm8136_rtc_clk *rtc = to_gm8136_rtc_clk(hw);
++	u32 val;
++
++	regmap_read(rtc->map, GM8136_PMU_CLK_SEL, &val);
++
++	return val & GM8136_PMU_RTC_CLK_SEL_BIT ? 1 : 0;
++}
++
++static int gm8136_rtc_set_parent(struct clk_hw *hw, u8 index)
++{
++	struct gm8136_rtc_clk *rtc = to_gm8136_rtc_clk(hw);
++	u32 val;
++
++	if (index > 1)
++		return -EINVAL;
++
++	val = index ? GM8136_PMU_RTC_CLK_SEL_BIT : 0;
++	regmap_update_bits(rtc->map, GM8136_PMU_CLK_SEL,
++			   GM8136_PMU_RTC_CLK_SEL_BIT, val);
++
++	return 0;
++}
++
++static unsigned long gm8136_rtc_recalc_rate(struct clk_hw *hw,
++					    unsigned long parent_rate)
++{
++	struct gm8136_rtc_clk *rtc = to_gm8136_rtc_clk(hw);
++	u32 val, div;
++
++	regmap_read(rtc->map, GM8136_PMU_DIV_CTRL, &val);
++	div = FIELD_GET(GENMASK(31, 24), val) + 1;
++
++	return parent_rate / div;
++}
++
++static int gm8136_rtc_determine_rate(struct clk_hw *hw,
++				     struct clk_rate_request *req)
++{
++	unsigned long parent_rate = req->best_parent_rate;
++	unsigned long div;
++
++	if (!parent_rate)
++		parent_rate = clk_hw_get_rate(clk_hw_get_parent(hw));
++	if (!parent_rate || !req->rate)
++		return -EINVAL;
++
++	div = DIV_ROUND_CLOSEST(parent_rate, req->rate);
++	div = clamp_t(unsigned long, div, 1, 256);
++	req->rate = parent_rate / div;
++
++	return 0;
++}
++
++static int gm8136_rtc_set_rate(struct clk_hw *hw, unsigned long rate,
++			       unsigned long parent_rate)
++{
++	struct gm8136_rtc_clk *rtc = to_gm8136_rtc_clk(hw);
++	unsigned long div;
++
++	div = DIV_ROUND_CLOSEST(parent_rate, rate);
++	div = clamp_t(unsigned long, div, 1, 256);
++	div--;
++
++	regmap_update_bits(rtc->map, GM8136_PMU_DIV_CTRL, GENMASK(31, 24),
++			   FIELD_PREP(GENMASK(31, 24), div));
++
++	return 0;
++}
++
++static const struct clk_ops gm8136_rtc_ops = {
++	.get_parent = gm8136_rtc_get_parent,
++	.set_parent = gm8136_rtc_set_parent,
++	.recalc_rate = gm8136_rtc_recalc_rate,
++	.determine_rate = gm8136_rtc_determine_rate,
++	.set_rate = gm8136_rtc_set_rate,
++};
++
++static struct clk_hw *gm8136_register_rtc_clk(const struct gm8136_clk_ctx *ctx,
++					      struct clk_hw *adda_div2)
++{
++	const struct clk_parent_data parents[] = {
++		{ .fw_name = "rtc" },
++		{ .hw = adda_div2 },
++	};
++	struct gm8136_rtc_clk *rtc;
++
++	rtc = gm8136_alloc(ctx, sizeof(*rtc));
++	if (!rtc)
++		return ERR_PTR(-ENOMEM);
++
++	rtc->map = ctx->map;
++
++	return gm8136_register(ctx, rtc, &rtc->hw, "gm8136_rtc_src",
++			       &gm8136_rtc_ops, parents, 2, 0);
++}
++
++static const u32 gm8136_rmii_mux_table[] = { 0, 2 };
++
++static int gm8136_register_clocks(const struct gm8136_clk_ctx *ctx,
++				  struct clk_hw **hws)
++{
++	const struct clk_parent_data xtal_parent = { .fw_name = "xtal" };
++	struct clk_hw *pll1_div2, *pll2_div2, *pll1_cntp3;
++	struct clk_hw *mux, *div, *adda, *adda_div2;
++	struct clk_hw *pll1 = gm8136_pll[0], *pll2 = gm8136_pll[1];
++	struct clk_hw *pll3 = gm8136_pll[2];
++	struct clk_parent_data uart_parents[2];
++	struct clk_parent_data pll2_pll1_parents[2];
++	struct clk_parent_data sdc_parents[2];
++	struct clk_parent_data audio_parents[3];
++	int i;
++
++	pll1_div2 = gm8136_register_div_fixed(ctx, "gm8136_pll1_div2", pll1,
++					      0, 2);
++	if (IS_ERR(pll1_div2))
++		return PTR_ERR(pll1_div2);
++	pll2_div2 = gm8136_register_div_fixed(ctx, "gm8136_pll2_div2", pll2,
++					      0, 2);
++	if (IS_ERR(pll2_div2))
++		return PTR_ERR(pll2_div2);
++	pll1_cntp3 = gm8136_register_div(ctx, "gm8136_pll1_cntp3", pll1,
++					 GM8136_PMU_CLK_SEL, 24, 3, true);
++	if (IS_ERR(pll1_cntp3))
++		return PTR_ERR(pll1_cntp3);
++
++	uart_parents[0] = (struct clk_parent_data){ .hw = pll2_div2 };
++	uart_parents[1] = (struct clk_parent_data){ .hw = pll1_div2 };
++	mux = gm8136_register_mux(ctx, "gm8136_uart_mux", uart_parents, 2,
++				  NULL, GM8136_PMU_CLK_SEL, 3, 1);
++	if (IS_ERR(mux))
++		return PTR_ERR(mux);
++	div = gm8136_register_div(ctx, "gm8136_uart_div", mux,
++				  GM8136_PMU_DIV_CTRL, 16, 6, false);
++	if (IS_ERR(div))
++		return PTR_ERR(div);
++	hws[GM8136_CLK_UART] =
++		gm8136_register_gate(ctx, "gm8136_uart", div,
++				     CLK_SET_RATE_PARENT,
++				     GM8136_PMU_APB_CLK_OFF0,
++				     GM8136_PMU_UART0_BIT);
++
++	pll2_pll1_parents[0] = (struct clk_parent_data){ .hw = pll2 };
++	pll2_pll1_parents[1] = (struct clk_parent_data){ .hw = pll1 };
++	mux = gm8136_register_mux(ctx, "gm8136_rmii_mux", pll2_pll1_parents, 2,
++				  gm8136_rmii_mux_table, GM8136_PMU_CLK_SEL,
++				  4, 2);
++	if (IS_ERR(mux))
++		return PTR_ERR(mux);
++	div = gm8136_register_div(ctx, "gm8136_rmii_div", mux,
++				  GM8136_PMU_DIV_CTRL, 8, 4, false);
++	if (IS_ERR(div))
++		return PTR_ERR(div);
++	hws[GM8136_CLK_RMII_MAC] =
++		gm8136_register_gate(ctx, "gm8136_rmii_mac", div,
++				     CLK_SET_RATE_PARENT,
++				     GM8136_PMU_AHB_CLK_OFF,
++				     GM8136_PMU_RMII_MAC_BIT);
++	hws[GM8136_CLK_RMII_CKO] =
++		gm8136_register_gate(ctx, "gm8136_rmii_cko", div,
++				     CLK_IS_CRITICAL, GM8136_PMU_HC_CLK_OFF,
++				     GM8136_PMU_RMII_CKO_BIT);
++
++	mux = gm8136_register_mux(ctx, "gm8136_spi_mux", pll2_pll1_parents, 2,
++				  NULL, GM8136_PMU_CLK_SEL, 10, 1);
++	if (IS_ERR(mux))
++		return PTR_ERR(mux);
++	div = gm8136_register_div(ctx, "gm8136_spi_div", mux,
++				  GM8136_PMU_SPI_DIV, 0, 3, false);
++	if (IS_ERR(div))
++		return PTR_ERR(div);
++	hws[GM8136_CLK_SPI] =
++		gm8136_register_gate(ctx, "gm8136_spi", div,
++				     CLK_SET_RATE_PARENT,
++				     GM8136_PMU_AHB_CLK_OFF,
++				     GM8136_PMU_SPI_BIT);
++
++	sdc_parents[0] = (struct clk_parent_data){ .hw = pll2 };
++	sdc_parents[1] = (struct clk_parent_data){ .hw = pll1_div2 };
++	mux = gm8136_register_mux(ctx, "gm8136_sdc_mux", sdc_parents, 2, NULL,
++				  GM8136_PMU_CLK_SEL, 7, 1);
++	if (IS_ERR(mux))
++		return PTR_ERR(mux);
++	div = gm8136_register_div(ctx, "gm8136_sdc_div", mux,
++				  GM8136_PMU_DIV_CTRL, 0, 3, false);
++	if (IS_ERR(div))
++		return PTR_ERR(div);
++	div = gm8136_register_div_fixed(ctx, "gm8136_sdc_clk", div,
++					CLK_SET_RATE_PARENT, 2);
++	if (IS_ERR(div))
++		return PTR_ERR(div);
++	hws[GM8136_CLK_SDC] =
++		gm8136_register_gate(ctx, "gm8136_sdc", div,
++				     CLK_SET_RATE_PARENT,
++				     GM8136_PMU_AHB_CLK_OFF,
++				     GM8136_PMU_SDC_BIT);
++
++	audio_parents[0] = (struct clk_parent_data){ .hw = pll3 };
++	audio_parents[1] = (struct clk_parent_data){ .hw = pll1_cntp3 };
++	audio_parents[2] = (struct clk_parent_data){ .hw = pll2 };
++
++	mux = gm8136_register_mux(ctx, "gm8136_adda_mux", audio_parents, 3,
++				  NULL, GM8136_PMU_CLK_SEL, 15, 2);
++	if (IS_ERR(mux))
++		return PTR_ERR(mux);
++	adda = gm8136_register_div(ctx, "gm8136_adda", mux,
++				   GM8136_PMU_ADDA_DIV, 24, 6, false);
++	if (IS_ERR(adda))
++		return PTR_ERR(adda);
++	hws[GM8136_CLK_ADDA] = adda;
++	hws[GM8136_CLK_ADDA_MCLK] =
++		gm8136_register_gate(ctx, "gm8136_adda_mclk", adda,
++				     CLK_SET_RATE_PARENT,
++				     GM8136_PMU_HC_CLK_OFF,
++				     GM8136_PMU_ADDA_MCLK_BIT);
++	hws[GM8136_CLK_ADDA_APB] =
++		gm8136_register_gate(ctx, "gm8136_adda_apb", gm8136_apb, 0,
++				     GM8136_PMU_APB_CLK_OFF0,
++				     GM8136_PMU_ADDA_APB_BIT);
++	adda_div2 = gm8136_register_div_fixed(ctx, "gm8136_adda_div2", adda,
++					      0, 2);
++	if (IS_ERR(adda_div2))
++		return PTR_ERR(adda_div2);
++	hws[GM8136_CLK_ADDA_DIV2] = adda_div2;
++	hws[GM8136_CLK_RTC_SRC] = gm8136_register_rtc_clk(ctx, adda_div2);
++
++	mux = gm8136_register_mux(ctx, "gm8136_ssp0_mux", audio_parents, 3,
++				  NULL, GM8136_PMU_CLK_SEL, 11, 2);
++	if (IS_ERR(mux))
++		return PTR_ERR(mux);
++	div = gm8136_register_div(ctx, "gm8136_ssp0_div", mux,
++				  GM8136_PMU_ADDA_DIV, 0, 6, false);
++	if (IS_ERR(div))
++		return PTR_ERR(div);
++	hws[GM8136_CLK_SSP0] =
++		gm8136_register_gate(ctx, "gm8136_ssp0", div,
++				     CLK_SET_RATE_PARENT,
++				     GM8136_PMU_APB_CLK_OFF0,
++				     GM8136_PMU_SSP0_BIT);
++
++	div = gm8136_register_div_pdata(ctx, "gm8136_saradc_div", &xtal_parent,
++					GM8136_PMU_ADDA_DIV, 16, 6, false);
++	if (IS_ERR(div))
++		return PTR_ERR(div);
++	hws[GM8136_CLK_SARADC] =
++		gm8136_register_gate(ctx, "gm8136_saradc", div,
++				     CLK_SET_RATE_PARENT,
++				     GM8136_PMU_HC_CLK_OFF,
++				     GM8136_PMU_SARADC_BIT);
++	hws[GM8136_CLK_SARADC_APB] =
++		gm8136_register_gate(ctx, "gm8136_saradc_apb", gm8136_apb, 0,
++				     GM8136_PMU_APB_CLK_OFF0,
++				     GM8136_PMU_SARADC_APB_BIT);
++
++	hws[GM8136_CLK_I2C] =
++		gm8136_register_gate(ctx, "gm8136_i2c", gm8136_apb, 0,
++				     GM8136_PMU_APB_CLK_OFF0,
++				     GM8136_PMU_I2C_BIT);
++	hws[GM8136_CLK_RTC] =
++		gm8136_register_gate(ctx, "gm8136_rtc", gm8136_apb, 0,
++				     GM8136_PMU_APB_CLK_OFF0,
++				     GM8136_PMU_RTC_BIT);
++	hws[GM8136_CLK_GPIO0] =
++		gm8136_register_gate(ctx, "gm8136_gpio0", gm8136_apb, 0,
++				     GM8136_PMU_APB_CLK_OFF0,
++				     GM8136_PMU_GPIO0_BIT);
++	hws[GM8136_CLK_GPIO1] =
++		gm8136_register_gate(ctx, "gm8136_gpio1", gm8136_apb, 0,
++				     GM8136_PMU_APB_CLK_OFF0,
++				     GM8136_PMU_GPIO1_BIT);
++	hws[GM8136_CLK_USB] =
++		gm8136_register_gate(ctx, "gm8136_usb", gm8136_ahb, 0,
++				     GM8136_PMU_AHB_CLK_OFF,
++				     GM8136_PMU_USB_BIT);
++	hws[GM8136_CLK_USB_PHY] =
++		gm8136_register_gate(ctx, "gm8136_usb_phy", gm8136_ahb, 0,
++				     GM8136_PMU_HC_CLK_OFF,
++				     GM8136_PMU_USB_PHY_BIT);
++
++	for (i = 0; i < GM8136_CLK_NUM; i++)
++		if (IS_ERR(hws[i]))
++			return PTR_ERR(hws[i]);
++
++	return 0;
++}
++
++static int gm8136_reset_assert(struct reset_controller_dev *rcdev,
++			       unsigned long id)
++{
++	struct gm8136_reset *rst = container_of(rcdev, struct gm8136_reset,
++						 rcdev);
++	unsigned int bit = gm8136_reset_bits[id];
++
++	return regmap_update_bits(rst->map, GM8136_PMU_IP_RESET, BIT(bit), 0);
++}
++
++static int gm8136_reset_deassert(struct reset_controller_dev *rcdev,
++				 unsigned long id)
++{
++	struct gm8136_reset *rst = container_of(rcdev, struct gm8136_reset,
++						 rcdev);
++	unsigned int bit = gm8136_reset_bits[id];
++
++	return regmap_update_bits(rst->map, GM8136_PMU_IP_RESET, BIT(bit),
++				  BIT(bit));
++}
++
++static int gm8136_reset_status(struct reset_controller_dev *rcdev,
++			       unsigned long id)
++{
++	struct gm8136_reset *rst = container_of(rcdev, struct gm8136_reset,
++						 rcdev);
++	unsigned int bit = gm8136_reset_bits[id];
++	u32 val;
++
++	regmap_read(rst->map, GM8136_PMU_IP_RESET, &val);
++
++	return !(val & BIT(bit));
++}
++
++static const struct reset_control_ops gm8136_reset_ops = {
++	.assert = gm8136_reset_assert,
++	.deassert = gm8136_reset_deassert,
++	.status = gm8136_reset_status,
++};
++
++static int gm8136_pmu_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct clk_hw *hws[GM8136_CLK_NUM];
++	struct gm8136_clk_ctx ctx;
++	struct gm8136_reset *rst;
++	struct regmap *map;
++	int ret;
++
++	/* The early clocks are needed for everything else. */
++	if (!gm8136_clk_data)
++		return -ENODEV;
++
++	map = syscon_node_to_regmap(dev->of_node);
++	if (IS_ERR(map))
++		return dev_err_probe(dev, PTR_ERR(map), "no syscon regmap\n");
++
++	ctx.dev = dev;
++	ctx.np = dev->of_node;
++	ctx.map = map;
++	memcpy(hws, gm8136_clk_data->hws, sizeof(hws));
++	ret = gm8136_register_clocks(&ctx, hws);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register clocks\n");
++	memcpy(gm8136_clk_data->hws, hws, sizeof(hws));
++
++	rst = devm_kzalloc(dev, sizeof(*rst), GFP_KERNEL);
++	if (!rst)
++		return -ENOMEM;
++
++	rst->map = map;
++	rst->rcdev.owner = THIS_MODULE;
++	rst->rcdev.nr_resets = ARRAY_SIZE(gm8136_reset_bits);
++	rst->rcdev.ops = &gm8136_reset_ops;
++	rst->rcdev.dev = dev;
++	rst->rcdev.of_node = dev->of_node;
++
++	ret = devm_reset_controller_register(dev, &rst->rcdev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register resets\n");
++
++	return 0;
++}
++
++static const struct of_device_id gm8136_pmu_of_match[] = {
++	{ .compatible = "grainmedia,gm8136-pmu" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gm8136_pmu_of_match);
++
++static struct platform_driver gm8136_pmu_driver = {
++	.driver = {
++		.name = "gm8136-pmu",
++		.of_match_table = gm8136_pmu_of_match,
++		.suppress_bind_attrs = true,
++	},
++	.probe = gm8136_pmu_probe,
++};
++builtin_platform_driver(gm8136_pmu_driver);
++
++static const struct regmap_config gm8136_regmap_config = {
++	.reg_bits = 32,
++	.val_bits = 32,
++	.reg_stride = 4,
++	.max_register = 0xffc,
++};
++
++/*
++ * Only the clocks needed by the timer and the critical gates are
++ * registered here; the rest follows from the platform driver.
++ */
++static void __init gm8136_clk_init(struct device_node *np)
++{
++	struct gm8136_clk_ctx ctx = { .np = np };
++	struct clk_hw_onecell_data *data;
++	void __iomem *base;
++	struct clk_hw *pll1, *pll2, *pll3, *ahb, *apb;
++	u32 val;
++	int i;
++
++	data = kzalloc_flex(*data, hws, GM8136_CLK_NUM);
++	if (!data)
++		return;
++	data->num = GM8136_CLK_NUM;
++	for (i = 0; i < GM8136_CLK_NUM; i++)
++		data->hws[i] = ERR_PTR(-EPROBE_DEFER);
++
++	base = of_iomap(np, 0);
++	if (!base)
++		goto err_free;
++
++	/*
++	 * Register the regmap with syscon ourselves.  syscon would attach
++	 * the crystal clock to it and switch it around every access.
++	 */
++	ctx.map = regmap_init_mmio(NULL, base, &gm8136_regmap_config);
++	if (IS_ERR(ctx.map))
++		goto err_unmap;
++	if (of_syscon_register_regmap(np, ctx.map))
++		goto err_regmap;
++
++	pll1 = gm8136_register_pll(&ctx, "gm8136_pll1", GM8136_PMU_PLL1_CTRL,
++				   4, 11, true);
++	pll2 = gm8136_register_pll(&ctx, "gm8136_pll2", GM8136_PMU_PLL2_CTRL,
++				   4, 11, true);
++	pll3 = gm8136_register_pll(&ctx, "gm8136_pll3", GM8136_PMU_PLL2_CTRL,
++				   20, 27, false);
++	if (IS_ERR(pll1) || IS_ERR(pll2) || IS_ERR(pll3))
++		goto err;
++
++	/* The AHB source is selected by strap pins. */
++	regmap_read(ctx.map, GM8136_PMU_PLL1_CTRL, &val);
++	switch (FIELD_GET(GENMASK(19, 18), val)) {
++	case 0:
++		ahb = gm8136_register_div_fixed(&ctx, "gm8136_ahb", pll1, 0, 3);
++		break;
++	case 1:
++		ahb = gm8136_register_div_fixed(&ctx, "gm8136_ahb", pll2, 0, 3);
++		break;
++	default:
++		ahb = gm8136_register_div_fixed(&ctx, "gm8136_ahb", pll2, 0, 4);
++		break;
++	}
++	if (IS_ERR(ahb))
++		goto err;
++
++	apb = gm8136_register_div_fixed(&ctx, "gm8136_apb", ahb, 0, 2);
++	if (IS_ERR(apb))
++		goto err;
++	data->hws[GM8136_CLK_APB] = apb;
++
++	/* Clocks that must stay on because no driver consumes them yet. */
++	if (IS_ERR(gm8136_register_gate(&ctx, "gm8136_intc", ahb,
++					CLK_IS_CRITICAL,
++					GM8136_PMU_AXI_CLK_OFF,
++					GM8136_PMU_AXI_INTC_BIT)) ||
++	    IS_ERR(gm8136_register_gate(&ctx, "gm8136_wdt", apb,
++					CLK_IS_CRITICAL,
++					GM8136_PMU_APB_CLK_OFF0,
++					GM8136_PMU_WDT_BIT)) ||
++	    IS_ERR(gm8136_register_gate(&ctx, "gm8136_timer0", apb,
++					CLK_IS_CRITICAL,
++					GM8136_PMU_APB_CLK_OFF0,
++					GM8136_PMU_TIMER0_BIT)) ||
++	    IS_ERR(gm8136_register_gate(&ctx, "gm8136_timer1", apb,
++					CLK_IS_CRITICAL,
++					GM8136_PMU_APB_CLK_OFF0,
++					GM8136_PMU_TIMER1_BIT)) ||
++	    IS_ERR(gm8136_register_gate(&ctx, "gm8136_timer2", apb,
++					CLK_IS_CRITICAL,
++					GM8136_PMU_APB_CLK_OFF0,
++					GM8136_PMU_TIMER2_BIT)))
++		goto err;
++
++	if (of_clk_add_hw_provider(np, of_clk_hw_onecell_get, data))
++		goto err;
++
++	gm8136_pll[0] = pll1;
++	gm8136_pll[1] = pll2;
++	gm8136_pll[2] = pll3;
++	gm8136_ahb = ahb;
++	gm8136_apb = apb;
++	gm8136_clk_data = data;
++	return;
++
++err:
++	/* Registered clocks stay; the system cannot boot without a timer. */
++	pr_err("gm8136-clk: failed to register clocks\n");
++	return;
++err_regmap:
++	regmap_exit(ctx.map);
++err_unmap:
++	iounmap(base);
++err_free:
++	kfree(data);
++	pr_err("gm8136-clk: cannot map PMU\n");
++}
++
++CLK_OF_DECLARE_DRIVER(gm8136_clk, "grainmedia,gm8136-pmu", gm8136_clk_init);

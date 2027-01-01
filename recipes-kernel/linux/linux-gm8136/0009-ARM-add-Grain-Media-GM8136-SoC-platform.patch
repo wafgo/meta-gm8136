@@ -1,0 +1,74 @@
+From b07bbabccb72acac3d75087fbe2d2413a357d890 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 21:56:19 +0100
+Subject: [PATCH 09/42] ARM: add Grain Media GM8136 SoC platform
+
+Add the mach-grainmedia platform for the GM8136/GM8136S camera SoCs.
+The FA626TE core, FTINTC030 interrupt controller and FTTMR010 timer are
+selected; the board is described by device tree.
+
+Tested on a TriVision camera: boots to an initramfs shell on ttyS0.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ MAINTAINERS                      |  9 +++++++++
+ arch/arm/Kconfig                 |  2 ++
+ arch/arm/mach-grainmedia/Kconfig | 15 +++++++++++++++
+ 3 files changed, 26 insertions(+)
+ create mode 100644 arch/arm/mach-grainmedia/Kconfig
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 38fdab455..886064476 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -11531,6 +11531,15 @@ F:	drivers/gpio/gpiolib-cdev.c
+ F:	include/uapi/linux/gpio.h
+ F:	tools/gpio/
+ 
++GRAIN MEDIA GM8136 ARM ARCHITECTURE
++M:	Wadim Mueller <wafgo01@gmail.com>
++L:	linux-arm-kernel@lists.infradead.org (moderated for non-subscribers)
++S:	Maintained
++F:	Documentation/devicetree/bindings/arm/grainmedia.yaml
++F:	Documentation/devicetree/bindings/interrupt-controller/faraday,ftintc030.yaml
++F:	arch/arm/mach-grainmedia/
++F:	drivers/irqchip/irq-ftintc030.c
++
+ GRETH 10/100/1G Ethernet MAC device driver
+ M:	Andreas Larsson <andreas@gaisler.com>
+ L:	netdev@vger.kernel.org
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+index 0cc289a71..67bbfc816 100644
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -391,6 +391,8 @@ source "arch/arm/mach-footbridge/Kconfig"
+ 
+ source "arch/arm/mach-gemini/Kconfig"
+ 
++source "arch/arm/mach-grainmedia/Kconfig"
++
+ source "arch/arm/mach-highbank/Kconfig"
+ 
+ source "arch/arm/mach-hisi/Kconfig"
+diff --git a/arch/arm/mach-grainmedia/Kconfig b/arch/arm/mach-grainmedia/Kconfig
+new file mode 100644
+index 000000000..63c91526c
+--- /dev/null
++++ b/arch/arm/mach-grainmedia/Kconfig
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config ARCH_GM8136
++	bool "Grain Media GM8136 SoCs"
++	depends on ARCH_MULTI_V5
++	depends on CPU_LITTLE_ENDIAN
++	select CPU_FA626TE
++	select FARADAY_FTINTC030
++	select FTTMR010_TIMER
++	help
++	  Support for the Grain Media GM8136 and GM8136S camera SoCs, which
++	  use a Faraday FA626TE core.
++
++	  The SoCs are used in low cost IP cameras.  Select this to build
++	  a kernel for such a device; the board is described by a device
++	  tree.

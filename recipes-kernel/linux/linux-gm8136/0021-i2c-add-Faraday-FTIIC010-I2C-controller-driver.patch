@@ -1,0 +1,417 @@
+From 73a816b7e086e64e01cc470b3daffe00aeece86d Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:43:52 +0100
+Subject: [PATCH 21/42] i2c: add Faraday FTIIC010 I2C controller driver
+
+The FTIIC010 is a Faraday I2C controller with byte-by-byte transfers.
+Transfers are interrupt-driven using the DT, DR, BERR and AL status
+interrupts.  Address NACKs return -ENXIO so probing absent devices
+fails; zero length messages send STOP after the address byte.
+
+A driver for the same IP was posted in 2011:
+https://lore.kernel.org/lkml/1308032369-1615-1-git-send-email-ratbert.chuang@gmail.com/
+
+Tested on a TriVision camera with the ISL1208 at 0x6f; a write to an
+absent address returns -ENXIO.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ MAINTAINERS                       |   1 +
+ drivers/i2c/busses/Kconfig        |  10 +
+ drivers/i2c/busses/Makefile       |   1 +
+ drivers/i2c/busses/i2c-ftiic010.c | 340 ++++++++++++++++++++++++++++++
+ 4 files changed, 352 insertions(+)
+ create mode 100644 drivers/i2c/busses/i2c-ftiic010.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 0845f7c45..66060f148 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -11544,6 +11544,7 @@ F:	Documentation/devicetree/bindings/pinctrl/grainmedia,gm8136-pinctrl.yaml
+ F:	arch/arm/boot/dts/grainmedia/
+ F:	arch/arm/mach-grainmedia/
+ F:	drivers/clk/clk-gm8136.c
++F:	drivers/i2c/busses/i2c-ftiic010.c
+ F:	drivers/irqchip/irq-ftintc030.c
+ F:	drivers/phy/phy-gm8136-usb.c
+ F:	drivers/pinctrl/pinctrl-gm8136.c
+diff --git a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+index 275aaa7f3..961da5fe8 100644
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -683,6 +683,16 @@ config I2C_EXYNOS5
+ 	  Exynos5433, Exynos7, Exynos850 and ExynosAutoV9.
+ 	  Choose Y here only if you build for such Samsung SoC.
+ 
++config I2C_FTIIC010
++	tristate "Faraday FTIIC010 I2C controller"
++	depends on ARCH_GM8136 || COMPILE_TEST
++	help
++	  Say yes here to build support for the Faraday FTIIC010 I2C
++	  controller, found on Grain Media SoCs.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called i2c-ftiic010.
++
+ config I2C_GPIO
+ 	tristate "GPIO-based bitbanging I2C"
+ 	depends on GPIOLIB || COMPILE_TEST
+diff --git a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+index e5440de0f..ec635132c 100644
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -65,6 +65,7 @@ obj-$(CONFIG_I2C_DIGICOLOR)	+= i2c-digicolor.o
+ obj-$(CONFIG_I2C_EG20T)		+= i2c-eg20t.o
+ obj-$(CONFIG_I2C_EMEV2)		+= i2c-emev2.o
+ obj-$(CONFIG_I2C_EXYNOS5)	+= i2c-exynos5.o
++obj-$(CONFIG_I2C_FTIIC010)	+= i2c-ftiic010.o
+ obj-$(CONFIG_I2C_GPIO)		+= i2c-gpio.o
+ obj-$(CONFIG_I2C_HIGHLANDER)	+= i2c-highlander.o
+ obj-$(CONFIG_I2C_HISI)		+= i2c-hisi.o
+diff --git a/drivers/i2c/busses/i2c-ftiic010.c b/drivers/i2c/busses/i2c-ftiic010.c
+new file mode 100644
+index 000000000..c917d38da
+--- /dev/null
++++ b/drivers/i2c/busses/i2c-ftiic010.c
+@@ -0,0 +1,340 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Faraday FTIIC010 I2C controller.
++ *
++ * Copyright (C) 2010 Faraday Technology
++ *
++ * Register layout and transfer sequence follow the vendor driver by
++ * Po-Yu Chuang <ratbert@faraday-tech.com>.
++ */
++
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/property.h>
++
++#define FTIIC010_CR			0x00
++#define FTIIC010_SR			0x04
++#define FTIIC010_CDR			0x08
++#define FTIIC010_DR			0x0c
++#define FTIIC010_TGSR			0x14
++
++#define FTIIC010_CR_I2C_RST		BIT(0)
++#define FTIIC010_CR_I2C_EN		BIT(1)
++#define FTIIC010_CR_SCL_EN		BIT(2)
++#define FTIIC010_CR_START		BIT(4)
++#define FTIIC010_CR_STOP		BIT(5)
++#define FTIIC010_CR_NAK			BIT(6)
++#define FTIIC010_CR_TB_EN		BIT(7)
++#define FTIIC010_CR_DTI_EN		BIT(8)
++#define FTIIC010_CR_DRI_EN		BIT(9)
++#define FTIIC010_CR_BERRI_EN		BIT(10)
++#define FTIIC010_CR_ALI_EN		BIT(13)
++
++#define FTIIC010_SR_DT			BIT(4)
++#define FTIIC010_SR_DR			BIT(5)
++#define FTIIC010_SR_BERR		BIT(6)
++#define FTIIC010_SR_AL			BIT(10)
++#define FTIIC010_SR_IRQ_MASK		(FTIIC010_SR_DT | FTIIC010_SR_DR | \
++					 FTIIC010_SR_BERR | FTIIC010_SR_AL)
++
++#define FTIIC010_CDR_MASK		GENMASK(17, 0)
++#define FTIIC010_DR_MASK		GENMASK(7, 0)
++#define FTIIC010_TGSR_TSR(x)		((x) & 0x3ff)
++#define FTIIC010_TGSR_GSR(x)		(((x) & 0x7) << 10)
++
++#define FTIIC010_GSR			2
++#define FTIIC010_TSR			27
++#define FTIIC010_DEFAULT_FREQ		100000
++#define FTIIC010_MIN_FREQ		50000
++#define FTIIC010_MAX_FREQ		400000
++#define FTIIC010_TIMEOUT_US		10000
++#define FTIIC010_TIMEOUT_MS		100
++
++struct ftiic010 {
++	struct device *dev;
++	void __iomem *base;
++	struct clk *clk;
++	struct i2c_adapter adap;
++	struct completion done;
++	u32 sr;
++	unsigned int bus_freq;
++};
++
++static void ftiic010_set_cr(struct ftiic010 *i2c, bool start, bool stop,
++			    bool nak, bool tx)
++{
++	u32 cr = FTIIC010_CR_I2C_EN | FTIIC010_CR_SCL_EN |
++		 FTIIC010_CR_TB_EN | FTIIC010_CR_BERRI_EN |
++		 FTIIC010_CR_ALI_EN;
++
++	cr |= tx ? FTIIC010_CR_DTI_EN : FTIIC010_CR_DRI_EN;
++	if (start)
++		cr |= FTIIC010_CR_START;
++	if (stop)
++		cr |= FTIIC010_CR_STOP;
++	if (nak)
++		cr |= FTIIC010_CR_NAK;
++
++	writel(cr, i2c->base + FTIIC010_CR);
++}
++
++static int ftiic010_reset(struct ftiic010 *i2c)
++{
++	u32 val;
++	int ret;
++
++	writel(FTIIC010_CR_I2C_RST, i2c->base + FTIIC010_CR);
++	ret = readl_poll_timeout(i2c->base + FTIIC010_CR, val,
++				 !(val & FTIIC010_CR_I2C_RST), 10,
++				 FTIIC010_TIMEOUT_US);
++	if (ret)
++		dev_err(i2c->dev, "controller reset timed out\n");
++
++	return ret;
++}
++
++static int ftiic010_hw_init(struct ftiic010 *i2c)
++{
++	unsigned long pclk = clk_get_rate(i2c->clk);
++	u32 cdr, div;
++	int ret;
++
++	if (!pclk)
++		return -EINVAL;
++
++	ret = ftiic010_reset(i2c);
++	if (ret)
++		return ret;
++
++	writel(FTIIC010_TGSR_TSR(FTIIC010_TSR) |
++	       FTIIC010_TGSR_GSR(FTIIC010_GSR),
++	       i2c->base + FTIIC010_TGSR);
++
++	div = pclk / i2c->bus_freq;
++	if (div < FTIIC010_GSR + 4)
++		return -EINVAL;
++
++	cdr = (div - FTIIC010_GSR) / 2 - 2;
++	writel(cdr & FTIIC010_CDR_MASK, i2c->base + FTIIC010_CDR);
++
++	return 0;
++}
++
++static irqreturn_t ftiic010_irq(int irq, void *dev_id)
++{
++	struct ftiic010 *i2c = dev_id;
++	u32 sr;
++
++	sr = readl(i2c->base + FTIIC010_SR);
++	if (!(sr & FTIIC010_SR_IRQ_MASK))
++		return IRQ_NONE;
++
++	i2c->sr |= sr;
++	complete(&i2c->done);
++
++	return IRQ_HANDLED;
++}
++
++static int ftiic010_wait_irq(struct ftiic010 *i2c, u32 *sr)
++{
++	unsigned long time_left;
++
++	time_left = wait_for_completion_timeout(&i2c->done,
++						msecs_to_jiffies(FTIIC010_TIMEOUT_MS));
++	if (!time_left)
++		return -ETIMEDOUT;
++
++	*sr = i2c->sr;
++	return 0;
++}
++
++static int ftiic010_tx_byte(struct ftiic010 *i2c, u8 data, bool start,
++			    bool stop, bool address)
++{
++	u32 sr;
++	int ret;
++
++	reinit_completion(&i2c->done);
++	i2c->sr = 0;
++	writel(data, i2c->base + FTIIC010_DR);
++	ftiic010_set_cr(i2c, start, stop, false, true);
++
++	ret = ftiic010_wait_irq(i2c, &sr);
++	if (ret)
++		return ret;
++
++	if (sr & FTIIC010_SR_AL)
++		return -EAGAIN;
++	if (sr & FTIIC010_SR_BERR)
++		return address ? -ENXIO : -EIO;
++
++	return 0;
++}
++
++static int ftiic010_rx_byte(struct ftiic010 *i2c, bool stop, bool nak)
++{
++	u32 sr;
++	int ret;
++
++	reinit_completion(&i2c->done);
++	i2c->sr = 0;
++	ftiic010_set_cr(i2c, false, stop, nak, false);
++
++	ret = ftiic010_wait_irq(i2c, &sr);
++	if (ret)
++		return ret;
++
++	if (sr & FTIIC010_SR_AL)
++		return -EAGAIN;
++	if (sr & FTIIC010_SR_BERR)
++		return -EIO;
++
++	return readl(i2c->base + FTIIC010_DR) & FTIIC010_DR_MASK;
++}
++
++static int ftiic010_xfer_msg(struct ftiic010 *i2c, struct i2c_msg *msg,
++			     bool last)
++{
++	u8 addr = i2c_8bit_addr_from_msg(msg);
++	bool read = msg->flags & I2C_M_RD;
++	unsigned int i;
++	int ret;
++
++	ret = ftiic010_tx_byte(i2c, addr, true, last && !msg->len,
++			       true);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < msg->len; i++) {
++		bool last_byte = i + 1 == msg->len;
++
++		if (read) {
++			ret = ftiic010_rx_byte(i2c, last && last_byte,
++					       last_byte);
++			if (ret < 0)
++				return ret;
++			msg->buf[i] = ret;
++		} else {
++			ret = ftiic010_tx_byte(i2c, msg->buf[i], false,
++					       last && last_byte, false);
++			if (ret)
++				return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int ftiic010_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
++			 int num)
++{
++	struct ftiic010 *i2c = i2c_get_adapdata(adap);
++	int i, ret;
++
++	for (i = 0; i < num; i++) {
++		ret = ftiic010_xfer_msg(i2c, &msgs[i], i == num - 1);
++		if (ret) {
++			ftiic010_hw_init(i2c);
++			return ret;
++		}
++	}
++
++	return num;
++}
++
++static u32 ftiic010_functionality(struct i2c_adapter *adap)
++{
++	return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL;
++}
++
++static const struct i2c_adapter_quirks ftiic010_quirks = {
++	.flags = I2C_AQ_NO_ZERO_LEN_READ,
++};
++
++static const struct i2c_algorithm ftiic010_algorithm = {
++	.xfer = ftiic010_xfer,
++	.functionality = ftiic010_functionality,
++};
++
++static int ftiic010_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ftiic010 *i2c;
++	u32 bus_freq = FTIIC010_DEFAULT_FREQ;
++	int irq, ret;
++
++	i2c = devm_kzalloc(dev, sizeof(*i2c), GFP_KERNEL);
++	if (!i2c)
++		return -ENOMEM;
++
++	i2c->dev = dev;
++	init_completion(&i2c->done);
++	i2c->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(i2c->base))
++		return PTR_ERR(i2c->base);
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	i2c->clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(i2c->clk))
++		return dev_err_probe(dev, PTR_ERR(i2c->clk),
++				     "failed to get clock\n");
++
++	device_property_read_u32(dev, "clock-frequency", &bus_freq);
++	if (bus_freq < FTIIC010_MIN_FREQ || bus_freq > FTIIC010_MAX_FREQ)
++		return dev_err_probe(dev, -EINVAL,
++				     "unsupported bus frequency %u Hz\n",
++				     bus_freq);
++	i2c->bus_freq = bus_freq;
++
++	i2c->adap.owner = THIS_MODULE;
++	i2c->adap.algo = &ftiic010_algorithm;
++	i2c->adap.quirks = &ftiic010_quirks;
++	i2c->adap.dev.parent = dev;
++	device_set_node(&i2c->adap.dev, dev_fwnode(dev));
++	strscpy(i2c->adap.name, dev_name(dev), sizeof(i2c->adap.name));
++	i2c_set_adapdata(&i2c->adap, i2c);
++
++	ret = ftiic010_hw_init(i2c);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to initialize controller\n");
++
++	ret = devm_request_irq(dev, irq, ftiic010_irq, 0, dev_name(dev), i2c);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request IRQ\n");
++
++	ret = devm_i2c_add_adapter(dev, &i2c->adap);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static const struct of_device_id ftiic010_of_match[] = {
++	{ .compatible = "faraday,ftiic010" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ftiic010_of_match);
++
++static struct platform_driver ftiic010_driver = {
++	.driver = {
++		.name = "ftiic010",
++		.of_match_table = ftiic010_of_match,
++	},
++	.probe = ftiic010_probe,
++};
++module_platform_driver(ftiic010_driver);
++
++MODULE_AUTHOR("Wadim Mueller <wafgo01@gmail.com>");
++MODULE_DESCRIPTION("Faraday FTIIC010 I2C bus adapter");
++MODULE_LICENSE("GPL");

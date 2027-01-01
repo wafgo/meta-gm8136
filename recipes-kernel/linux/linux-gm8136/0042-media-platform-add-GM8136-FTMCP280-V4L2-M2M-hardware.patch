@@ -1,0 +1,1220 @@
+From 133c488e71d01c26b6ce9cbae5587ace057b505c Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Fri, 1 Jan 2027 18:18:48 +0100
+Subject: [PATCH 42/42] media: platform: add GM8136 FTMCP280 V4L2 M2M hardware
+ H.264 encoder
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ .../dts/grainmedia/grainmedia-gm8136.dtsi     |   13 +
+ .../boot/dts/grainmedia/trivision-camera.dts  |    4 +
+ drivers/clk/clk-gm8136.c                      |   17 +-
+ drivers/media/platform/grainmedia/Kconfig     |   11 +
+ drivers/media/platform/grainmedia/Makefile    |    1 +
+ .../media/platform/grainmedia/gm8136-cam.c    |    4 +-
+ .../media/platform/grainmedia/gm8136-h264.c   | 1018 +++++++++++++++++
+ .../dt-bindings/clock/grainmedia,gm8136-pmu.h |    3 +
+ .../dt-bindings/reset/grainmedia,gm8136-pmu.h |    1 +
+ 9 files changed, 1069 insertions(+), 3 deletions(-)
+ create mode 100644 drivers/media/platform/grainmedia/gm8136-h264.c
+
+diff --git a/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi b/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
+index 5c497c55e..ea3f9f0b3 100644
+--- a/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
++++ b/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
+@@ -194,6 +194,19 @@ mmc0: mmc@92800000 {
+ 			status = "disabled";
+ 		};
+ 
++		h264e: video-codec@92c00000 {
++			compatible = "grainmedia,gm8136-h264";
++			reg = <0x92c00000 0x1000>, <0x92d00000 0x1000>;
++			reg-names = "mcp280", "vcache";
++			interrupts = <29 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pmu GM8136_CLK_MCP280_AXI>,
++				 <&pmu GM8136_CLK_MCP280_AHB>,
++				 <&pmu GM8136_CLK_MCP280_CORE>;
++			clock-names = "axi", "ahb", "core";
++			resets = <&pmu GM8136_RESET_MCP280>;
++			status = "disabled";
++		};
++
+ 		usb0: usb@93000000 {
+ 			compatible = "grainmedia,gm8136-fotg210", "faraday,fotg210";
+ 			reg = <0x93000000 0x1000>;
+diff --git a/arch/arm/boot/dts/grainmedia/trivision-camera.dts b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+index 2f2514397..1e079bebb 100644
+--- a/arch/arm/boot/dts/grainmedia/trivision-camera.dts
++++ b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+@@ -112,6 +112,10 @@ cam0_in: endpoint {
+ 	};
+ };
+ 
++&h264e {
++	status = "okay";
++};
++
+ &ethernet0 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&rmii_pins>;
+diff --git a/drivers/clk/clk-gm8136.c b/drivers/clk/clk-gm8136.c
+index 9078a9924..4cbbd53cd 100644
+--- a/drivers/clk/clk-gm8136.c
++++ b/drivers/clk/clk-gm8136.c
+@@ -28,6 +28,7 @@
+ #define GM8136_PMU_DIV_CTRL		0x70
+ #define GM8136_PMU_ADDA_DIV		0x74
+ #define GM8136_PMU_EXTCLK_DIV		0x78
++#define GM8136_PMU_MCP280_PWM		0x8c
+ #define GM8136_PMU_ISP_PWM		0x90
+ #define GM8136_PMU_MCP100_PWM		0x98
+ #define GM8136_PMU_IP_RESET		0xa0
+@@ -39,6 +40,7 @@
+ #define GM8136_PMU_RTC_CLK_SEL_BIT	BIT(0)
+ 
+ #define GM8136_PMU_AXI_INTC_BIT		BIT(8)
++#define GM8136_PMU_MCP280_AXI_BIT	BIT(13)
+ #define GM8136_PMU_ISP_AXI_BIT		BIT(16)
+ #define GM8136_PMU_VCAP_AXI_BIT		BIT(17)
+ #define GM8136_PMU_ADDA_MCLK_BIT	BIT(2)
+@@ -52,6 +54,7 @@
+ #define GM8136_PMU_USB_BIT		BIT(9)
+ #define GM8136_PMU_SPI_BIT		BIT(15)
+ #define GM8136_PMU_SDC_BIT		BIT(14)
++#define GM8136_PMU_MCP280_AHB_BIT	BIT(19)
+ #define GM8136_PMU_ISP_AHB_BIT		BIT(21)
+ #define GM8136_PMU_UART0_BIT		BIT(0)
+ #define GM8136_PMU_SSP0_BIT		BIT(4)
+@@ -66,7 +69,7 @@
+ #define GM8136_PMU_TIMER1_BIT		BIT(12)
+ #define GM8136_PMU_TIMER2_BIT		BIT(13)
+ 
+-#define GM8136_CLK_NUM			28
++#define GM8136_CLK_NUM			31
+ 
+ static const unsigned int gm8136_reset_bits[] = {
+ 	[GM8136_RESET_MAC]	= 18,
+@@ -77,6 +80,7 @@ static const unsigned int gm8136_reset_bits[] = {
+ 	[GM8136_RESET_CSIRX]	= 25,
+ 	[GM8136_RESET_VCAP]	= 0,
+ 	[GM8136_RESET_ISP]	= 3,
++	[GM8136_RESET_MCP280]	= 1,
+ };
+ 
+ struct gm8136_gate {
+@@ -815,6 +819,17 @@ static int gm8136_register_clocks(const struct gm8136_clk_ctx *ctx,
+ 	hws[GM8136_CLK_MCP100_CORE] =
+ 		gm8136_register_pwm_gate(ctx, "gm8136_mcp100_core", pll1,
+ 					 GM8136_PMU_MCP100_PWM);
++	hws[GM8136_CLK_MCP280_AXI] =
++		gm8136_register_gate(ctx, "gm8136_mcp280_axi", gm8136_ahb, 0,
++				     GM8136_PMU_AXI_CLK_OFF,
++				     GM8136_PMU_MCP280_AXI_BIT);
++	hws[GM8136_CLK_MCP280_AHB] =
++		gm8136_register_gate(ctx, "gm8136_mcp280_ahb", gm8136_ahb, 0,
++				     GM8136_PMU_AHB_CLK_OFF,
++				     GM8136_PMU_MCP280_AHB_BIT);
++	hws[GM8136_CLK_MCP280_CORE] =
++		gm8136_register_pwm_gate(ctx, "gm8136_mcp280_core", pll1,
++					 GM8136_PMU_MCP280_PWM);
+ 
+ 	for (i = 0; i < GM8136_CLK_NUM; i++)
+ 		if (IS_ERR(hws[i]))
+diff --git a/drivers/media/platform/grainmedia/Kconfig b/drivers/media/platform/grainmedia/Kconfig
+index e3d48d241..a2f8652e0 100644
+--- a/drivers/media/platform/grainmedia/Kconfig
++++ b/drivers/media/platform/grainmedia/Kconfig
+@@ -11,3 +11,14 @@ config VIDEO_GM8136_CAM
+ 	help
+ 	  V4L2 video capture driver for the Grain Media GM8136/GM8136S
+ 	  ISP328 and VCAP300 camera pipeline.
++
++config VIDEO_GM8136_H264
++	tristate "Grain Media GM8136 FTMCP280 hardware H.264 encoder driver"
++	depends on V4L_PLATFORM_DRIVERS
++	depends on VIDEO_DEV && OF
++	depends on ARCH_GM8136 || COMPILE_TEST
++	select V4L2_MEM2MEM_DEV
++	select VIDEOBUF2_DMA_CONTIG
++	help
++	  V4L2 M2M hardware H.264 encoder driver for the Faraday FTMCP280
++	  video encoder on Grain Media GM8136/GM8136S SoCs.
+diff --git a/drivers/media/platform/grainmedia/Makefile b/drivers/media/platform/grainmedia/Makefile
+index 064d069a8..64d5a8434 100644
+--- a/drivers/media/platform/grainmedia/Makefile
++++ b/drivers/media/platform/grainmedia/Makefile
+@@ -1,2 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_VIDEO_GM8136_CAM) += gm8136-cam.o
++obj-$(CONFIG_VIDEO_GM8136_H264) += gm8136-h264.o
+diff --git a/drivers/media/platform/grainmedia/gm8136-cam.c b/drivers/media/platform/grainmedia/gm8136-cam.c
+index 753860d8e..3cc0544c4 100644
+--- a/drivers/media/platform/grainmedia/gm8136-cam.c
++++ b/drivers/media/platform/grainmedia/gm8136-cam.c
+@@ -569,7 +569,7 @@ static int gm8136_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
+ 		return sizes[0] < cam->fmt.sizeimage ? -EINVAL : 0;
+ 
+ 	*nplanes = 1;
+-	sizes[0] = cam->fmt.sizeimage;
++	sizes[0] = cam->fmt.width * round_up(cam->fmt.height, 16) * 2;
+ 	return 0;
+ }
+ 
+@@ -908,7 +908,7 @@ static int gm8136_notify_complete(struct v4l2_async_notifier *notifier)
+ 					      notifier);
+ 	int ret;
+ 
+-	ret = video_register_device(&cam->vdev, VFL_TYPE_VIDEO, -1);
++	ret = video_register_device(&cam->vdev, VFL_TYPE_VIDEO, 0);
+ 	if (ret)
+ 		return ret;
+ 
+diff --git a/drivers/media/platform/grainmedia/gm8136-h264.c b/drivers/media/platform/grainmedia/gm8136-h264.c
+new file mode 100644
+index 000000000..4b92b28fc
+--- /dev/null
++++ b/drivers/media/platform/grainmedia/gm8136-h264.c
+@@ -0,0 +1,1018 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * V4L2 M2M hardware H.264 encoder driver for Grain Media GM8136 / GM8136S
++ * (Faraday FTMCP280 + VCache, Baseline Profile, packed UYVY422 -> Annex-B H.264).
++ */
++
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++
++/* FTMCP280 registers */
++#define MCP280_PARM(n)		((n) * 4)
++#define MCP280_CMD0		0x80
++#define MCP280_CMD2		0x88
++#define MCP280_STS0		0xc0
++#define MCP280_STS1		0xc4	/* bits [23:0] = bitstream length */
++#define MCP280_IRQ		0xc8	/* bits [4:0] status W1C, [20:16] mask */
++#define MCP280_CUR_TOP		0x100
++#define MCP280_CUR_BTM		0x104
++#define MCP280_REF0_L0_Y	0x108
++#define MCP280_REF0_L0_C	0x10c
++#define MCP280_REC_Y		0x120
++#define MCP280_REC_C		0x124
++#define MCP280_SYSINFO		0x138
++#define MCP280_MVINFO		0x13c
++#define MCP280_L1COL		0x140
++#define MCP280_BS_SIZE		0x144
++#define MCP280_BS_ADDR		0x148
++#define MCP280_ILF_Y		0x14c
++#define MCP280_ILF_C		0x150
++#define MCP280_SWAP		0x180
++#define MCP280_SYNTAX_BASE	0x400
++
++/* VCache registers */
++#define VCACHE_CTRL		0x00
++#define VCACHE_STS		0x04
++#define VCACHE_REF0		0x20
++#define VCACHE_REF1		0x24
++#define VCACHE_REF2		0x28
++#define VCACHE_REF3		0x2c
++#define VCACHE_LOADBASE0	0x30
++#define VCACHE_LOADBASE1	0x34
++#define VCACHE_DISILF		0x38
++#define VCACHE_LOADBASE3	0x3c
++
++#define GM8136_H264_MIN_W	128
++#define GM8136_H264_MIN_H	96
++#define GM8136_H264_MAX_W	1920
++#define GM8136_H264_MAX_H	1088
++#define GM8136_H264_BS_SIZE	(512 * 1024)
++
++struct gm8136_h264_buf {
++	void *vaddr;
++	dma_addr_t paddr;
++	size_t size;
++};
++
++struct gm8136_h264_dev {
++	struct device *dev;
++	void __iomem *regs;
++	void __iomem *vcache;
++	struct clk_bulk_data *clks;
++	int num_clks;
++	struct reset_control *rst;
++
++	struct v4l2_device v4l2_dev;
++	struct v4l2_m2m_dev *m2m_dev;
++	struct video_device vdev;
++	struct mutex lock;
++
++	struct completion irq_done;
++	u32 irq_sts;
++	u32 syntax_idx;
++};
++
++struct gm8136_h264_ctx {
++	struct v4l2_fh fh;
++	struct gm8136_h264_dev *dev;
++	struct v4l2_ctrl_handler ctrls;
++
++	u32 width;
++	u32 height;
++	u32 qp;
++	u32 gop_size;
++	u32 frame_num;
++	u32 idr_pic_id;
++	bool force_keyframe;
++	int ref_idx;
++
++	/* Internal hardware working buffers */
++	struct gm8136_h264_buf rec_y[2];
++	struct gm8136_h264_buf rec_c[2];
++	struct gm8136_h264_buf sysinfo;
++	struct gm8136_h264_buf mvinfo;
++	struct gm8136_h264_buf l1col;
++	bool bufs_allocated;
++};
++
++static inline u32 m280_rd(struct gm8136_h264_dev *d, u32 off)
++{
++	return readl(d->regs + off);
++}
++
++static inline void m280_wr(struct gm8136_h264_dev *d, u32 off, u32 val)
++{
++	writel(val, d->regs + off);
++}
++
++static inline u32 vc_rd(struct gm8136_h264_dev *d, u32 off)
++{
++	return readl(d->vcache + off);
++}
++
++static inline void vc_wr(struct gm8136_h264_dev *d, u32 off, u32 val)
++{
++	writel(val, d->vcache + off);
++}
++
++/* --- Hardware bitstream syntax packer (0x400..) --- */
++
++static void syn_reset(struct gm8136_h264_dev *d)
++{
++	d->syntax_idx = 0;
++}
++
++static void syn_u_raw(struct gm8136_h264_dev *d, u32 val, u32 bits)
++{
++	m280_wr(d, MCP280_SYNTAX_BASE + d->syntax_idx * 4, bits & 0x3f);
++	m280_wr(d, MCP280_SYNTAX_BASE + (d->syntax_idx + 1) * 4, val);
++	d->syntax_idx += 2;
++}
++
++static void syn_u(struct gm8136_h264_dev *d, u32 val, u32 bits)
++{
++	m280_wr(d, MCP280_SYNTAX_BASE + d->syntax_idx * 4, (bits & 0x3f) | 0x40);
++	m280_wr(d, MCP280_SYNTAX_BASE + (d->syntax_idx + 1) * 4, val);
++	d->syntax_idx += 2;
++}
++
++static void syn_ue(struct gm8136_h264_dev *d, u32 val)
++{
++	m280_wr(d, MCP280_SYNTAX_BASE + d->syntax_idx * 4, 0xc0);
++	m280_wr(d, MCP280_SYNTAX_BASE + (d->syntax_idx + 1) * 4, val);
++	d->syntax_idx += 2;
++}
++
++static void syn_se(struct gm8136_h264_dev *d, s32 val)
++{
++	u32 code = (val > 0) ? (u32)(2 * val - 1) : (u32)(-2 * val);
++
++	syn_ue(d, code);
++}
++
++static void syn_rbsp_trailing(struct gm8136_h264_dev *d)
++{
++	u32 off = MCP280_SYNTAX_BASE + (d->syntax_idx - 2) * 4;
++
++	m280_wr(d, off, m280_rd(d, off) | 0x100);
++}
++
++static int syn_flush(struct gm8136_h264_dev *d)
++{
++	u32 off = MCP280_SYNTAX_BASE + (d->syntax_idx - 2) * 4;
++	int i;
++
++	m280_wr(d, off, m280_rd(d, off) | 0x200);
++	m280_wr(d, MCP280_CMD2, 0x1000);
++
++	for (i = 0; i < 4096; i++) {
++		if (m280_rd(d, MCP280_STS0) & BIT(1)) {
++			d->syntax_idx = 0;
++			return 0;
++		}
++		udelay(1);
++	}
++	return -ETIMEDOUT;
++}
++
++static int hw_reset(struct gm8136_h264_dev *d)
++{
++	int i;
++
++	m280_wr(d, MCP280_CMD0, 0x4);
++	for (i = 0; i < 4096; i++) {
++		if (m280_rd(d, MCP280_STS0) & BIT(3))
++			break;
++		udelay(1);
++	}
++	if (i == 4096)
++		return -ETIMEDOUT;
++
++	m280_wr(d, MCP280_CMD0, 0x80000000);
++	for (i = 0; i < 10; i++)
++		(void)m280_rd(d, MCP280_STS0);
++
++	m280_wr(d, MCP280_IRQ, 0);
++	m280_wr(d, MCP280_PARM(21), 0x00400000);
++
++	/* Reset VCache */
++	vc_wr(d, VCACHE_CTRL, vc_rd(d, VCACHE_CTRL) | 0x10);
++	for (i = 0; i < 4096; i++) {
++		if (vc_rd(d, VCACHE_STS) & BIT(1))
++			break;
++		udelay(1);
++	}
++	if (i == 4096)
++		return -ETIMEDOUT;
++
++	vc_wr(d, VCACHE_CTRL, vc_rd(d, VCACHE_CTRL) | 0x100);
++	(void)vc_rd(d, VCACHE_CTRL);
++	(void)vc_rd(d, VCACHE_CTRL);
++	vc_wr(d, VCACHE_CTRL, 1);
++
++	return 0;
++}
++
++static int hw_write_sps(struct gm8136_h264_dev *d, u32 width, u32 height)
++{
++	u32 mb_w = DIV_ROUND_UP(width, 16);
++	u32 mb_h = DIV_ROUND_UP(height, 16);
++	u32 crop_b = (mb_h * 16 - height) / 2;
++	u32 level = (mb_w * mb_h <= 1620) ? 30 : 40;
++
++	syn_reset(d);
++	syn_u_raw(d, 0x00000001, 32);	/* start code */
++	syn_u_raw(d, 0x67, 8);		/* NAL: SPS */
++	syn_u(d, 66, 8);		/* profile_idc = Baseline (66) */
++	syn_u(d, 0xc0, 8);		/* constraint_set0_flag | set1_flag */
++	syn_u(d, level, 8);		/* level_idc */
++	syn_ue(d, 0);			/* seq_parameter_set_id = 0 */
++	syn_ue(d, 0);			/* log2_max_frame_num_minus4 = 0 (max 16) */
++	syn_ue(d, 2);			/* pic_order_cnt_type = 2 (no POC in slice hdr) */
++	syn_ue(d, 1);			/* max_num_ref_frames = 1 */
++	syn_u(d, 0, 1);			/* gaps_in_frame_num_value_allowed = 0 */
++	syn_ue(d, mb_w - 1);		/* pic_width_in_mbs_minus1 */
++	syn_ue(d, mb_h - 1);		/* pic_height_in_map_units_minus1 */
++	syn_u(d, 1, 1);			/* frame_mbs_only_flag = 1 */
++	syn_u(d, 1, 1);			/* direct_8x8_inference_flag = 1 */
++	if (crop_b) {
++		syn_u(d, 1, 1);		/* frame_cropping_flag = 1 */
++		syn_ue(d, 0);		/* left */
++		syn_ue(d, 0);		/* right */
++		syn_ue(d, 0);		/* top */
++		syn_ue(d, crop_b);	/* bottom (in 2-pixel units for 4:2:0) */
++	} else {
++		syn_u(d, 0, 1);		/* frame_cropping_flag = 0 */
++	}
++	syn_u(d, 0, 1);			/* vui_parameters_present_flag = 0 */
++	syn_rbsp_trailing(d);
++	return syn_flush(d);
++}
++
++static int hw_write_pps(struct gm8136_h264_dev *d)
++{
++	syn_reset(d);
++	syn_u_raw(d, 0x0000, 16);
++	syn_u(d, 0x0001, 16);
++	syn_u_raw(d, 0x68, 8);		/* NAL: PPS */
++	syn_ue(d, 0);			/* pic_parameter_set_id */
++	syn_ue(d, 0);			/* seq_parameter_set_id */
++	syn_u(d, 0, 1);			/* entropy_coding_mode_flag = 0 (CAVLC) */
++	syn_u(d, 0, 1);			/* bottom_field_pic_order_in_frame_present = 0 */
++	syn_ue(d, 0);			/* num_slice_groups_minus1 = 0 */
++	syn_ue(d, 0);			/* num_ref_idx_l0_default_active_minus1 = 0 */
++	syn_ue(d, 0);			/* num_ref_idx_l1_default_active_minus1 = 0 */
++	syn_u(d, 0, 1);			/* weighted_pred_flag = 0 */
++	syn_u(d, 0, 2);			/* weighted_bipred_idc = 0 */
++	syn_se(d, 0);			/* pic_init_qp_minus26 = 0 */
++	syn_se(d, 0);			/* pic_init_qs_minus26 = 0 */
++	syn_se(d, 0);			/* chroma_qp_index_offset = 0 */
++	syn_u(d, 1, 1);			/* deblocking_filter_control_present_flag = 1 */
++	syn_u(d, 0, 1);			/* constrained_intra_pred_flag = 0 */
++	syn_u(d, 0, 1);			/* redundant_pic_cnt_present_flag = 0 */
++	syn_rbsp_trailing(d);
++	return syn_flush(d);
++}
++
++static int hw_write_slice_hdr(struct gm8136_h264_dev *d, bool is_idr,
++			      u32 frame_num, u32 idr_pic_id, u32 qp)
++{
++	syn_reset(d);
++	syn_u_raw(d, 0x00000001, 32);
++	syn_u_raw(d, is_idr ? 0x65 : 0x41, 8);	/* IDR (5) or non-IDR ref (1) */
++	syn_ue(d, 0);				/* first_mb_in_slice = 0 */
++	syn_ue(d, is_idr ? 7 : 5);		/* slice_type: 7=I, 5=P */
++	syn_ue(d, 0);				/* pic_parameter_set_id = 0 */
++	syn_u(d, frame_num & 0xf, 4);		/* frame_num (4 bits) */
++	if (is_idr) {
++		syn_ue(d, idr_pic_id & 7);	/* idr_pic_id */
++		syn_u(d, 0, 1);			/* no_output_of_prior_pics_flag */
++		syn_u(d, 0, 1);			/* long_term_reference_flag */
++	} else {
++		syn_u(d, 0, 1);			/* num_ref_idx_active_override_flag = 0 */
++		syn_u(d, 0, 1);			/* ref_pic_list_modification_flag_l0 = 0 */
++		syn_u(d, 0, 1);			/* adaptive_ref_pic_marking_mode_flag = 0 */
++	}
++	syn_se(d, (s32)qp - 26);		/* slice_qp_delta */
++	syn_ue(d, 0);				/* disable_deblocking_filter_idc = 0 */
++	syn_se(d, 0);				/* slice_alpha_c0_offset_div2 = 0 */
++	syn_se(d, 0);				/* slice_beta_offset_div2 = 0 */
++	return syn_flush(d);
++}
++
++static u32 width_shift_bucket(u32 w)
++{
++	static const u32 tbl[] = { 0, 16, 32, 64, 128, 256, 512, 1024, 2048 };
++	int i;
++
++	for (i = ARRAY_SIZE(tbl) - 1; i > 0; i--)
++		if (w >= tbl[i])
++			return (u32)i;
++	return 0;
++}
++
++/* --- Internal DMA working buffer management --- */
++
++static int alloc_dma_buf(struct device *dev, struct gm8136_h264_buf *b, size_t sz)
++{
++	b->size = ALIGN(sz, 256);
++	b->vaddr = dma_alloc_coherent(dev, b->size, &b->paddr, GFP_KERNEL);
++	return b->vaddr ? 0 : -ENOMEM;
++}
++
++static void free_dma_buf(struct device *dev, struct gm8136_h264_buf *b)
++{
++	if (b->vaddr) {
++		dma_free_coherent(dev, b->size, b->vaddr, b->paddr);
++		b->vaddr = NULL;
++		b->paddr = 0;
++		b->size = 0;
++	}
++}
++
++static void ctx_free_bufs(struct gm8136_h264_ctx *ctx)
++{
++	struct device *dev = ctx->dev->dev;
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		free_dma_buf(dev, &ctx->rec_y[i]);
++		free_dma_buf(dev, &ctx->rec_c[i]);
++	}
++	free_dma_buf(dev, &ctx->sysinfo);
++	free_dma_buf(dev, &ctx->mvinfo);
++	free_dma_buf(dev, &ctx->l1col);
++	ctx->bufs_allocated = false;
++}
++
++static int ctx_alloc_bufs(struct gm8136_h264_ctx *ctx)
++{
++	struct device *dev = ctx->dev->dev;
++	u32 ah = round_up(ctx->height, 16);
++	size_t y_sz = ctx->width * ah;
++	size_t c_sz = y_sz / 2;
++	int i, ret;
++
++	if (ctx->bufs_allocated)
++		return 0;
++
++	for (i = 0; i < 2; i++) {
++		ret = alloc_dma_buf(dev, &ctx->rec_y[i], y_sz);
++		if (ret)
++			goto err;
++		ret = alloc_dma_buf(dev, &ctx->rec_c[i], c_sz);
++		if (ret)
++			goto err;
++	}
++	ret = alloc_dma_buf(dev, &ctx->sysinfo, ctx->width * 3);
++	if (ret)
++		goto err;
++	ret = alloc_dma_buf(dev, &ctx->mvinfo, y_sz / 32);
++	if (ret)
++		goto err;
++	ret = alloc_dma_buf(dev, &ctx->l1col, y_sz / 16);
++	if (ret)
++		goto err;
++
++	ctx->bufs_allocated = true;
++	return 0;
++
++err:
++	ctx_free_bufs(ctx);
++	return ret;
++}
++
++/* --- IRQ & M2M job execution --- */
++
++static irqreturn_t gm8136_h264_irq(int irq, void *dev_id)
++{
++	struct gm8136_h264_dev *d = dev_id;
++	u32 sts = m280_rd(d, MCP280_IRQ);
++
++	if (!(sts & 0x1f))
++		return IRQ_NONE;
++
++	d->irq_sts |= (sts & 0x1f);
++	m280_wr(d, MCP280_IRQ, sts & 0x1f);
++	complete(&d->irq_done);
++	return IRQ_HANDLED;
++}
++
++static void gm8136_h264_device_run(void *priv)
++{
++	struct gm8136_h264_ctx *ctx = priv;
++	struct gm8136_h264_dev *d = ctx->dev;
++	struct vb2_v4l2_buffer *src_buf, *dst_buf;
++	dma_addr_t src_pa, dst_pa, rec_y, rec_c, ref_y, ref_c;
++	u32 w = ctx->width, h = ctx->height;
++	u32 mb_w = DIV_ROUND_UP(w, 16), mb_h = DIV_ROUND_UP(h, 16);
++	u32 bs_size, bs_len = 0;
++	u32 slice_type;
++	bool is_idr;
++	int cur, prev, ret = 0, i;
++
++	src_buf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
++	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++
++	src_pa = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
++	dst_pa = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
++	bs_size = vb2_plane_size(&dst_buf->vb2_buf, 0);
++
++	is_idr = ctx->force_keyframe || (ctx->frame_num == 0) ||
++		 (ctx->gop_size > 0 && (ctx->frame_num % ctx->gop_size) == 0);
++	ctx->force_keyframe = false;
++	if (is_idr) {
++		ctx->frame_num = 0;
++		ctx->idr_pic_id++;
++	}
++
++	slice_type = is_idr ? 2U : 0U; /* 2=I-slice, 0=P-slice */
++	cur = ctx->ref_idx;
++	prev = cur ^ 1;
++	rec_y = ctx->rec_y[cur].paddr;
++	rec_c = ctx->rec_c[cur].paddr;
++	ref_y = ctx->rec_y[prev].paddr;
++	ref_c = ctx->rec_c[prev].paddr;
++
++	/* Wait for engine ready */
++	for (i = 0; i < 4096; i++) {
++		if (m280_rd(d, MCP280_STS1) & 0x03000000)
++			break;
++		udelay(1);
++	}
++
++	/* Setup bitstream output buffer */
++	m280_wr(d, MCP280_CMD2, 0x800);
++	m280_wr(d, MCP280_BS_ADDR, dst_pa);
++	m280_wr(d, MCP280_BS_SIZE, bs_size);
++	m280_wr(d, MCP280_CMD2, 0x800);
++
++	/* Parameter registers (verified from favc_enc.ko encode_one_slice_trigger) */
++	m280_wr(d, MCP280_PARM(0),
++		((mb_w - 1) & 0xff) |
++		(((mb_w - 1) & 0xff) << 8) |
++		(0U << 16) |
++		(((mb_h - 1) & 0xff) << 24));
++	m280_wr(d, MCP280_PARM(1),
++		4U | (4U << 6) |		/* h_sr = 4, v_sr = 4 */
++		(slice_type << 12) |
++		BIT(17) |			/* chroma_format_idc = 1 (4:2:0) */
++		BIT(18) |			/* is_last_slice = 1 */
++		(((mb_h - 1) & 0xff) << 24));
++	m280_wr(d, MCP280_PARM(2), 0);
++	m280_wr(d, MCP280_PARM(3),
++		BIT(14) |			/* fast_intra_4x4 */
++		((ctx->qp & 0x3f) << 26));
++	m280_wr(d, MCP280_PARM(4), is_idr ? 0xfff00000U : 0U);
++	m280_wr(d, MCP280_PARM(5),
++		(4U << 2) |			/* fixed QP mode */
++		BIT(5) |			/* no custom quant matrix */
++		BIT(31));			/* last slice, progressive */
++	m280_wr(d, MCP280_PARM(6), 0);		/* CAVLC */
++	m280_wr(d, MCP280_PARM(7), 0);
++	m280_wr(d, MCP280_PARM(8), 0);
++	m280_wr(d, MCP280_PARM(10), BIT(0) | BIT(1)); /* progressive raster UYVY422 */
++	m280_wr(d, MCP280_PARM(20), is_idr ? 0U : (width_shift_bucket(w) << 24));
++	m280_wr(d, MCP280_PARM(22), 0);
++
++	/* Memory DMA registers */
++	m280_wr(d, MCP280_CUR_TOP, src_pa);
++	m280_wr(d, MCP280_CUR_BTM, src_pa + w * 16);
++	m280_wr(d, MCP280_REC_Y, rec_y);
++	m280_wr(d, MCP280_REC_C, rec_c);
++	m280_wr(d, MCP280_ILF_Y, rec_y);
++	m280_wr(d, MCP280_ILF_C, rec_c);
++	m280_wr(d, MCP280_SYSINFO, ctx->sysinfo.paddr);
++	m280_wr(d, MCP280_MVINFO, ctx->mvinfo.paddr);
++	m280_wr(d, MCP280_L1COL, ctx->l1col.paddr);
++
++	if (w >= 208 && w <= 1920)
++		vc_wr(d, VCACHE_DISILF, 9);
++	else
++		vc_wr(d, VCACHE_DISILF, 0);
++
++	if (!is_idr) {
++		m280_wr(d, MCP280_REF0_L0_Y, ref_y);
++		m280_wr(d, MCP280_REF0_L0_C, ref_c);
++		if (w >= 208 && w <= 1920) {
++			vc_wr(d, VCACHE_REF0, (ref_y & ~0xffU) | 0x35);
++			vc_wr(d, VCACHE_REF1, (ref_c & ~0xffU) | 0x41);
++			vc_wr(d, VCACHE_REF2, 0);
++			vc_wr(d, VCACHE_REF3, 0);
++			if (w <= 960) {
++				vc_wr(d, VCACHE_LOADBASE0, w * 10);
++				vc_wr(d, VCACHE_LOADBASE1, w * 15);
++				vc_wr(d, VCACHE_LOADBASE3, w * 25);
++			} else {
++				vc_wr(d, VCACHE_LOADBASE0, 19200);
++			}
++			m280_wr(d, MCP280_SWAP, 6);
++		} else {
++			m280_wr(d, MCP280_SWAP, 0);
++		}
++	} else {
++		vc_wr(d, VCACHE_REF0, 0);
++		vc_wr(d, VCACHE_REF1, 0);
++		vc_wr(d, VCACHE_REF2, 0);
++		vc_wr(d, VCACHE_REF3, 0);
++		m280_wr(d, MCP280_SWAP, 0);
++	}
++
++	/* Pack SPS + PPS before IDR frames, then Slice Header */
++	if (is_idr) {
++		ret = hw_write_sps(d, w, h);
++		if (!ret)
++			ret = hw_write_pps(d);
++	}
++	if (!ret)
++		ret = hw_write_slice_hdr(d, is_idr, ctx->frame_num,
++					 ctx->idr_pic_id, ctx->qp);
++
++	if (!ret) {
++		reinit_completion(&d->irq_done);
++		d->irq_sts = 0;
++		/* Unmask all 5 IRQs (bits 20:16 = 0 -> unmasked) & trigger encode */
++		m280_wr(d, MCP280_IRQ, 0x1f);
++		m280_wr(d, MCP280_CMD0, 1);
++
++		if (!wait_for_completion_timeout(&d->irq_done,
++						 msecs_to_jiffies(200))) {
++			dev_err(d->dev, "H.264 encode timeout (sts0=%08x irq=%08x)\n",
++				m280_rd(d, MCP280_STS0), m280_rd(d, MCP280_IRQ));
++			hw_reset(d);
++			ret = -ETIMEDOUT;
++		} else if (d->irq_sts & ~BIT(0)) {
++			dev_err(d->dev, "H.264 encode error irq=0x%x\n", d->irq_sts);
++			hw_reset(d);
++			ret = -EIO;
++		} else {
++			bs_len = m280_rd(d, MCP280_STS1) & 0xffffff;
++			ctx->ref_idx ^= 1;
++			ctx->frame_num = (ctx->frame_num + 1) & 0xf;
++		}
++	}
++
++	src_buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++	dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++
++	dst_buf->vb2_buf.timestamp = src_buf->vb2_buf.timestamp;
++	dst_buf->flags = is_idr ? V4L2_BUF_FLAG_KEYFRAME : V4L2_BUF_FLAG_PFRAME;
++	vb2_set_plane_payload(&dst_buf->vb2_buf, 0, ret ? 0 : bs_len);
++
++	v4l2_m2m_buf_done(src_buf, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
++	v4l2_m2m_buf_done(dst_buf, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
++	v4l2_m2m_job_finish(d->m2m_dev, ctx->fh.m2m_ctx);
++}
++
++static const struct v4l2_m2m_ops gm8136_h264_m2m_ops = {
++	.device_run = gm8136_h264_device_run,
++};
++
++/* --- vb2_ops --- */
++
++static int h264_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
++			    unsigned int *nplanes, unsigned int sizes[],
++			    struct device *alloc_devs[])
++{
++	struct gm8136_h264_ctx *ctx = vb2_get_drv_priv(vq);
++	u32 sz = V4L2_TYPE_IS_OUTPUT(vq->type) ?
++		 (ctx->width * round_up(ctx->height, 16) * 2) : GM8136_H264_BS_SIZE;
++
++	if (*nbuffers < 2)
++		*nbuffers = 2;
++	if (*nplanes)
++		return sizes[0] < sz ? -EINVAL : 0;
++	*nplanes = 1;
++	sizes[0] = sz;
++	return 0;
++}
++
++static int h264_buf_prepare(struct vb2_buffer *vb)
++{
++	struct gm8136_h264_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	u32 sz = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
++		 (ctx->width * ctx->height * 2) : GM8136_H264_BS_SIZE;
++
++	if (vb2_plane_size(vb, 0) < sz)
++		return -EINVAL;
++	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
++		vb2_set_plane_payload(vb, 0, sz);
++	return 0;
++}
++
++static void h264_buf_queue(struct vb2_buffer *vb)
++{
++	struct gm8136_h264_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
++}
++
++static int h264_start_streaming(struct vb2_queue *vq, unsigned int count)
++{
++	struct gm8136_h264_ctx *ctx = vb2_get_drv_priv(vq);
++	int ret;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
++		ret = ctx_alloc_bufs(ctx);
++		if (ret)
++			return ret;
++		ctx->frame_num = 0;
++		ctx->force_keyframe = true;
++	}
++	return 0;
++}
++
++static void h264_stop_streaming(struct vb2_queue *vq)
++{
++	struct gm8136_h264_ctx *ctx = vb2_get_drv_priv(vq);
++	struct vb2_v4l2_buffer *vbuf;
++
++	for (;;) {
++		if (V4L2_TYPE_IS_OUTPUT(vq->type))
++			vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++		else
++			vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++		if (!vbuf)
++			break;
++		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++	}
++}
++
++static const struct vb2_ops gm8136_h264_vb2_ops = {
++	.queue_setup = h264_queue_setup,
++	.buf_prepare = h264_buf_prepare,
++	.buf_queue = h264_buf_queue,
++	.start_streaming = h264_start_streaming,
++	.stop_streaming = h264_stop_streaming,
++};
++
++static int queue_init(void *priv, struct vb2_queue *src_vq,
++		      struct vb2_queue *dst_vq)
++{
++	struct gm8136_h264_ctx *ctx = priv;
++	int ret;
++
++	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	src_vq->drv_priv = ctx;
++	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	src_vq->ops = &gm8136_h264_vb2_ops;
++	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	src_vq->lock = &ctx->dev->lock;
++	src_vq->dev = ctx->dev->dev;
++	ret = vb2_queue_init(src_vq);
++	if (ret)
++		return ret;
++
++	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	dst_vq->drv_priv = ctx;
++	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	dst_vq->ops = &gm8136_h264_vb2_ops;
++	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst_vq->lock = &ctx->dev->lock;
++	dst_vq->dev = ctx->dev->dev;
++	return vb2_queue_init(dst_vq);
++}
++
++/* --- V4L2 controls & ioctls --- */
++
++static int h264_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct gm8136_h264_ctx *ctx = container_of(ctrl->handler,
++						   struct gm8136_h264_ctx,
++						   ctrls);
++
++	switch (ctrl->id) {
++	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
++		ctx->gop_size = ctrl->val;
++		return 0;
++	case V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP:
++		ctx->qp = ctrl->val;
++		return 0;
++	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
++		ctx->force_keyframe = true;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct v4l2_ctrl_ops gm8136_h264_ctrl_ops = {
++	.s_ctrl = h264_s_ctrl,
++};
++
++static int h264_querycap(struct file *file, void *priv,
++			 struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, "gm8136-h264", sizeof(cap->driver));
++	strscpy(cap->card, "GM8136 FTMCP280 H.264", sizeof(cap->card));
++	strscpy(cap->bus_info, "platform:gm8136-h264", sizeof(cap->bus_info));
++	return 0;
++}
++
++static int h264_enum_fmt_out(struct file *file, void *priv,
++			     struct v4l2_fmtdesc *f)
++{
++	if (f->index > 0)
++		return -EINVAL;
++	f->pixelformat = V4L2_PIX_FMT_UYVY;
++	return 0;
++}
++
++static int h264_enum_fmt_cap(struct file *file, void *priv,
++			     struct v4l2_fmtdesc *f)
++{
++	if (f->index > 0)
++		return -EINVAL;
++	f->pixelformat = V4L2_PIX_FMT_H264;
++	return 0;
++}
++
++static void h264_fill_fmt(struct v4l2_pix_format *pix, u32 w, u32 h, bool out)
++{
++	w = clamp_t(u32, round_down(w, 16), GM8136_H264_MIN_W, GM8136_H264_MAX_W);
++	h = clamp_t(u32, round_down(h, 8), GM8136_H264_MIN_H, GM8136_H264_MAX_H);
++	pix->width = w;
++	pix->height = h;
++	pix->field = V4L2_FIELD_NONE;
++	pix->colorspace = V4L2_COLORSPACE_REC709;
++	if (out) {
++		pix->pixelformat = V4L2_PIX_FMT_UYVY;
++		pix->bytesperline = w * 2;
++		pix->sizeimage = w * h * 2;
++	} else {
++		pix->pixelformat = V4L2_PIX_FMT_H264;
++		pix->bytesperline = 0;
++		pix->sizeimage = GM8136_H264_BS_SIZE;
++	}
++}
++
++static int h264_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct gm8136_h264_ctx *ctx = container_of(file_to_v4l2_fh(file),
++						   struct gm8136_h264_ctx, fh);
++
++	h264_fill_fmt(&f->fmt.pix, ctx->width, ctx->height,
++		      V4L2_TYPE_IS_OUTPUT(f->type));
++	return 0;
++}
++
++static int h264_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	h264_fill_fmt(&f->fmt.pix, f->fmt.pix.width, f->fmt.pix.height,
++		      V4L2_TYPE_IS_OUTPUT(f->type));
++	return 0;
++}
++
++static int h264_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct gm8136_h264_ctx *ctx = container_of(file_to_v4l2_fh(file),
++						   struct gm8136_h264_ctx, fh);
++	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	h264_fill_fmt(&f->fmt.pix, f->fmt.pix.width, f->fmt.pix.height,
++		      V4L2_TYPE_IS_OUTPUT(f->type));
++	if (ctx->width != f->fmt.pix.width || ctx->height != f->fmt.pix.height) {
++		ctx_free_bufs(ctx);
++		ctx->width = f->fmt.pix.width;
++		ctx->height = f->fmt.pix.height;
++	}
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops gm8136_h264_ioctl_ops = {
++	.vidioc_querycap = h264_querycap,
++	.vidioc_enum_fmt_vid_out = h264_enum_fmt_out,
++	.vidioc_enum_fmt_vid_cap = h264_enum_fmt_cap,
++	.vidioc_g_fmt_vid_out = h264_g_fmt,
++	.vidioc_g_fmt_vid_cap = h264_g_fmt,
++	.vidioc_try_fmt_vid_out = h264_try_fmt,
++	.vidioc_try_fmt_vid_cap = h264_try_fmt,
++	.vidioc_s_fmt_vid_out = h264_s_fmt,
++	.vidioc_s_fmt_vid_cap = h264_s_fmt,
++	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
++	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
++	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
++	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
++};
++
++static int h264_open(struct file *file)
++{
++	struct gm8136_h264_dev *d = video_drvdata(file);
++	struct gm8136_h264_ctx *ctx;
++	int ret;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->dev = d;
++	ctx->width = 768;
++	ctx->height = 432;
++	ctx->qp = 28;
++	ctx->gop_size = 30;
++	ctx->force_keyframe = true;
++
++	v4l2_fh_init(&ctx->fh, video_devdata(file));
++	v4l2_ctrl_handler_init(&ctx->ctrls, 3);
++	v4l2_ctrl_new_std(&ctx->ctrls, &gm8136_h264_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_GOP_SIZE, 1, 300, 1, 30);
++	v4l2_ctrl_new_std(&ctx->ctrls, &gm8136_h264_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, 10, 51, 1, 28);
++	v4l2_ctrl_new_std(&ctx->ctrls, &gm8136_h264_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0, 0, 0, 0);
++	if (ctx->ctrls.error) {
++		ret = ctx->ctrls.error;
++		goto err_ctrl;
++	}
++	ctx->fh.ctrl_handler = &ctx->ctrls;
++
++	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(d->m2m_dev, ctx, queue_init);
++	if (IS_ERR(ctx->fh.m2m_ctx)) {
++		ret = PTR_ERR(ctx->fh.m2m_ctx);
++		goto err_ctrl;
++	}
++
++	file->private_data = &ctx->fh;
++	v4l2_fh_add(&ctx->fh, file);
++	return 0;
++
++err_ctrl:
++	v4l2_ctrl_handler_free(&ctx->ctrls);
++	kfree(ctx);
++	return ret;
++}
++
++static int h264_release(struct file *file)
++{
++	struct gm8136_h264_ctx *ctx = container_of(file->private_data,
++						   struct gm8136_h264_ctx, fh);
++
++	v4l2_fh_del(&ctx->fh, file);
++	v4l2_fh_exit(&ctx->fh);
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	ctx_free_bufs(ctx);
++	v4l2_ctrl_handler_free(&ctx->ctrls);
++	kfree(ctx);
++	return 0;
++}
++
++static const struct v4l2_file_operations gm8136_h264_fops = {
++	.owner = THIS_MODULE,
++	.open = h264_open,
++	.release = h264_release,
++	.poll = v4l2_m2m_fop_poll,
++	.mmap = v4l2_m2m_fop_mmap,
++	.unlocked_ioctl = video_ioctl2,
++};
++
++static const char * const gm8136_h264_clk_names[] = {
++	"axi", "ahb", "core",
++};
++
++static int gm8136_h264_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct gm8136_h264_dev *d;
++	int irq, i, ret;
++
++	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
++	if (!d)
++		return -ENOMEM;
++
++	d->dev = dev;
++	mutex_init(&d->lock);
++	init_completion(&d->irq_done);
++
++	d->regs = devm_platform_ioremap_resource_byname(pdev, "mcp280");
++	if (IS_ERR(d->regs))
++		return PTR_ERR(d->regs);
++
++	d->vcache = devm_platform_ioremap_resource_byname(pdev, "vcache");
++	if (IS_ERR(d->vcache))
++		return PTR_ERR(d->vcache);
++
++	d->num_clks = ARRAY_SIZE(gm8136_h264_clk_names);
++	d->clks = devm_kcalloc(dev, d->num_clks, sizeof(*d->clks), GFP_KERNEL);
++	if (!d->clks)
++		return -ENOMEM;
++	for (i = 0; i < d->num_clks; i++)
++		d->clks[i].id = gm8136_h264_clk_names[i];
++	ret = devm_clk_bulk_get(dev, d->num_clks, d->clks);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get clocks\n");
++
++	d->rst = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(d->rst))
++		return dev_err_probe(dev, PTR_ERR(d->rst), "failed to get reset\n");
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++	ret = devm_request_irq(dev, irq, gm8136_h264_irq, 0, "gm8136-h264", d);
++	if (ret)
++		return ret;
++
++	ret = clk_bulk_prepare_enable(d->num_clks, d->clks);
++	if (ret)
++		return ret;
++
++	reset_control_assert(d->rst);
++	udelay(20);
++	reset_control_deassert(d->rst);
++	udelay(20);
++
++	ret = hw_reset(d);
++	if (ret) {
++		dev_err(dev, "FTMCP280/VCache reset failed: %d\n", ret);
++		goto err_clk;
++	}
++
++	ret = v4l2_device_register(dev, &d->v4l2_dev);
++	if (ret)
++		goto err_clk;
++
++	d->m2m_dev = v4l2_m2m_init(&gm8136_h264_m2m_ops);
++	if (IS_ERR(d->m2m_dev)) {
++		ret = PTR_ERR(d->m2m_dev);
++		goto err_v4l2;
++	}
++
++	strscpy(d->vdev.name, "gm8136-h264", sizeof(d->vdev.name));
++	d->vdev.v4l2_dev = &d->v4l2_dev;
++	d->vdev.fops = &gm8136_h264_fops;
++	d->vdev.ioctl_ops = &gm8136_h264_ioctl_ops;
++	d->vdev.release = video_device_release_empty;
++	d->vdev.lock = &d->lock;
++	d->vdev.vfl_dir = VFL_DIR_M2M;
++	d->vdev.device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING;
++	video_set_drvdata(&d->vdev, d);
++
++	ret = video_register_device(&d->vdev, VFL_TYPE_VIDEO, 1);
++	if (ret)
++		goto err_m2m;
++
++	platform_set_drvdata(pdev, d);
++	dev_info(dev, "Faraday FTMCP280 H.264 encoder registered as %s\n",
++		 video_device_node_name(&d->vdev));
++	return 0;
++
++err_m2m:
++	v4l2_m2m_release(d->m2m_dev);
++err_v4l2:
++	v4l2_device_unregister(&d->v4l2_dev);
++err_clk:
++	clk_bulk_disable_unprepare(d->num_clks, d->clks);
++	return ret;
++}
++
++static void gm8136_h264_remove(struct platform_device *pdev)
++{
++	struct gm8136_h264_dev *d = platform_get_drvdata(pdev);
++
++	video_unregister_device(&d->vdev);
++	v4l2_m2m_release(d->m2m_dev);
++	v4l2_device_unregister(&d->v4l2_dev);
++	clk_bulk_disable_unprepare(d->num_clks, d->clks);
++}
++
++static const struct of_device_id gm8136_h264_of_match[] = {
++	{ .compatible = "grainmedia,gm8136-h264" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gm8136_h264_of_match);
++
++static struct platform_driver gm8136_h264_driver = {
++	.driver = {
++		.name = "gm8136-h264",
++		.of_match_table = gm8136_h264_of_match,
++	},
++	.probe = gm8136_h264_probe,
++	.remove = gm8136_h264_remove,
++};
++module_platform_driver(gm8136_h264_driver);
++
++MODULE_DESCRIPTION("Grain Media GM8136 FTMCP280 V4L2 M2M H.264 encoder driver");
++MODULE_LICENSE("GPL");
+diff --git a/include/dt-bindings/clock/grainmedia,gm8136-pmu.h b/include/dt-bindings/clock/grainmedia,gm8136-pmu.h
+index 9b315393c..af411c9e2 100644
+--- a/include/dt-bindings/clock/grainmedia,gm8136-pmu.h
++++ b/include/dt-bindings/clock/grainmedia,gm8136-pmu.h
+@@ -30,5 +30,8 @@
+ #define GM8136_CLK_VCAP_AXI	25
+ #define GM8136_CLK_MCP100	26
+ #define GM8136_CLK_MCP100_CORE	27
++#define GM8136_CLK_MCP280_AXI	28
++#define GM8136_CLK_MCP280_AHB	29
++#define GM8136_CLK_MCP280_CORE	30
+ 
+ #endif /* _DT_BINDINGS_CLOCK_GRAINMEDIA_GM8136_PMU_H */
+diff --git a/include/dt-bindings/reset/grainmedia,gm8136-pmu.h b/include/dt-bindings/reset/grainmedia,gm8136-pmu.h
+index 7804c5646..70f06b04a 100644
+--- a/include/dt-bindings/reset/grainmedia,gm8136-pmu.h
++++ b/include/dt-bindings/reset/grainmedia,gm8136-pmu.h
+@@ -10,5 +10,6 @@
+ #define GM8136_RESET_CSIRX	5
+ #define GM8136_RESET_VCAP	6
+ #define GM8136_RESET_ISP	7
++#define GM8136_RESET_MCP280	8
+ 
+ #endif /* _DT_BINDINGS_RESET_GRAINMEDIA_GM8136_PMU_H */

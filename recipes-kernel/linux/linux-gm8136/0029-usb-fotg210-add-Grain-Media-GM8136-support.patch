@@ -1,0 +1,199 @@
+From 6092587c4c871aecbaadda11140f6fa43b924847 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:44:36 +0100
+Subject: [PATCH 29/42] usb: fotg210: add Grain Media GM8136 support
+
+Get and power on the generic PHY before the first register access; it
+is optional except on GM8136, where an access without the PHY hangs the
+bus.  The core owns the PHY, so the HCD skips its own PHY setup.
+
+On GM8136, skip the Gemini VBUS status poll, leave the GINTM polarity
+bit clear because it keeps the interrupt asserted, and clear the OTG
+status latched by the VBUS cycle before enabling interrupts.
+
+Tested on a TriVision camera with a mt7601u WLAN stick in host mode.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ drivers/usb/fotg210/Kconfig        |  4 +-
+ drivers/usb/fotg210/fotg210-core.c | 85 +++++++++++++++++++++++++-----
+ drivers/usb/fotg210/fotg210-hcd.c  |  2 +
+ drivers/usb/fotg210/fotg210.h      |  1 +
+ 4 files changed, 78 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/usb/fotg210/Kconfig b/drivers/usb/fotg210/Kconfig
+index b7f0b78be..867316d59 100644
+--- a/drivers/usb/fotg210/Kconfig
++++ b/drivers/usb/fotg210/Kconfig
+@@ -4,8 +4,8 @@ config USB_FOTG210
+ 	tristate "Faraday FOTG210 USB2 Dual Role controller"
+ 	depends on USB || USB_GADGET
+ 	depends on HAS_DMA && HAS_IOMEM
+-	depends on ARCH_GEMINI || COMPILE_TEST
+-	default ARCH_GEMINI
++	depends on ARCH_GEMINI || ARCH_GM8136 || COMPILE_TEST
++	default ARCH_GEMINI || ARCH_GM8136
+ 	select MFD_SYSCON
+ 	help
+ 	  Faraday FOTG210 is a dual-mode USB controller that can act
+diff --git a/drivers/usb/fotg210/fotg210-core.c b/drivers/usb/fotg210/fotg210-core.c
+index 2ead1300d..931fe84aa 100644
+--- a/drivers/usb/fotg210/fotg210-core.c
++++ b/drivers/usb/fotg210/fotg210-core.c
+@@ -13,6 +13,7 @@
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm.h>
+ #include <linux/regmap.h>
+@@ -53,6 +54,41 @@
+ #define GEMINI_MISC_USB0_MINI_B		BIT(29)
+ #define GEMINI_MISC_USB1_MINI_B		BIT(30)
+ 
++static void fotg210_phy_exit(void *data)
++{
++	struct phy *phy = data;
++
++	phy_power_off(phy);
++	phy_exit(phy);
++}
++
++static int fotg210_phy_init(struct fotg210 *fotg)
++{
++	struct device *dev = fotg->dev;
++	struct phy *phy;
++	int ret;
++
++	/* The GM8136 controller hangs the bus without its PHY. */
++	if (fotg->is_gm8136)
++		phy = devm_phy_get(dev, "usb2-phy");
++	else
++		phy = devm_phy_optional_get(dev, "usb2-phy");
++	if (IS_ERR(phy))
++		return dev_err_probe(dev, PTR_ERR(phy), "failed to get PHY\n");
++
++	ret = phy_init(phy);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to init PHY\n");
++
++	ret = phy_power_on(phy);
++	if (ret) {
++		phy_exit(phy);
++		return dev_err_probe(dev, ret, "failed to power on PHY\n");
++	}
++
++	return devm_add_action_or_reset(dev, fotg210_phy_exit, phy);
++}
++
+ static int fotg210_gemini_init(struct fotg210 *fotg)
+ {
+ 	struct device *dev = fotg->dev;
+@@ -135,12 +171,18 @@ void fotg210_vbus(struct fotg210 *fotg, bool enable)
+ 		}
+ 	}
+ 
+-	ret = readl_poll_timeout(fotg->base + FOTG210_OTGCSR, val,
+-				 enable == !!(val & FOTG210_OTGCSR_A_VBUS_VLD),
+-				 1000, 500000);
+-	if (ret)
+-		dev_warn(fotg->dev, "timeout waiting for VBUS to %s\n",
+-			 str_enable_disable(enable));
++	/*
++	 * Only the Gemini PHY reports A_VBUS_VLD through OTGCSR.  The
++	 * GM8136 PHY keeps the bit set and needs no wait.
++	 */
++	if (!fotg->is_gm8136) {
++		ret = readl_poll_timeout(fotg->base + FOTG210_OTGCSR, val,
++					 enable == !!(val & FOTG210_OTGCSR_A_VBUS_VLD),
++					 1000, 500000);
++		if (ret)
++			dev_warn(fotg->dev, "timeout waiting for VBUS to %s\n",
++				 str_enable_disable(enable));
++	}
+ }
+ 
+ static void fotg210_init_host(struct fotg210 *fotg)
+@@ -152,9 +194,12 @@ static void fotg210_init_host(struct fotg210 *fotg)
+ 	val &= ~FOTG210_OTGCSR_B_HNP_EN;
+ 	writel(val, fotg->base + FOTG210_OTGCSR);
+ 
+-	/* Mask peripheral and OTG sources, enable the host source, active high. */
+-	writel(FOTG210_GINTM_MDEV_INT | FOTG210_GINTM_MOTG_INT |
+-	       FOTG210_GINTM_INT_POLARITY, fotg->base + FOTG210_GINTM);
++	/* Mask peripheral and OTG sources, enable the host source. */
++	val = FOTG210_GINTM_MDEV_INT | FOTG210_GINTM_MOTG_INT;
++	/* GM8136 wants the reset polarity, otherwise the IRQ stays asserted. */
++	if (!fotg->is_gm8136)
++		val |= FOTG210_GINTM_INT_POLARITY;
++	writel(val, fotg->base + FOTG210_GINTM);
+ 	writel(0, fotg->base + FOTG210_OTGIEN);
+ 	writel(readl(fotg->base + FOTG210_OTGISR),
+ 	       fotg->base + FOTG210_OTGISR);
+@@ -164,13 +209,21 @@ static void fotg210_init_host(struct fotg210 *fotg)
+ 	usleep_range(10000, 12000);
+ 	fotg210_vbus(fotg, true);
+ 	usleep_range(10000, 12000);
++
++	/* On GM8136 the VBUS cycle latches OTG status again. */
++	if (fotg->is_gm8136)
++		writel(readl(fotg->base + FOTG210_OTGISR),
++		       fotg->base + FOTG210_OTGISR);
+ }
+ 
+ static void fotg210_init_peripheral(struct fotg210 *fotg)
+ {
+-	/* Mask host and OTG sources, enable the device source, active high. */
+-	writel(FOTG210_GINTM_MHC_INT | FOTG210_GINTM_MOTG_INT |
+-	       FOTG210_GINTM_INT_POLARITY, fotg->base + FOTG210_GINTM);
++	u32 val = FOTG210_GINTM_MHC_INT | FOTG210_GINTM_MOTG_INT;
++
++	/* Mask host and OTG sources, enable the device source. */
++	if (!fotg->is_gm8136)
++		val |= FOTG210_GINTM_INT_POLARITY;
++	writel(val, fotg->base + FOTG210_GINTM);
+ 	writel(0, fotg->base + FOTG210_OTGIEN);
+ 	writel(readl(fotg->base + FOTG210_OTGISR),
+ 	       fotg->base + FOTG210_OTGISR);
+@@ -207,6 +260,14 @@ static int fotg210_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to reset controller\n");
+ 
++	fotg->is_gm8136 = of_device_is_compatible(dev->of_node,
++						  "grainmedia,gm8136-fotg210");
++
++	/* The PHY must be up before the first controller register access. */
++	ret = fotg210_phy_init(fotg);
++	if (ret)
++		return ret;
++
+ 	val = readl(fotg->base + FOTG210_OTGCSR);
+ 	fotg->mode = usb_get_dr_mode(dev);
+ 	/* Keep the historical fixed-host default for old device trees. */
+diff --git a/drivers/usb/fotg210/fotg210-hcd.c b/drivers/usb/fotg210/fotg210-hcd.c
+index 0a36820f1..1f0ef48c1 100644
+--- a/drivers/usb/fotg210/fotg210-hcd.c
++++ b/drivers/usb/fotg210/fotg210-hcd.c
+@@ -148,6 +148,8 @@ int fotg210_hcd_probe(struct platform_device *pdev, struct fotg210 *fotg)
+ 	hcd->regs = fotg->base;
+ 	hcd_to_fotg210_priv(hcd)->fotg = fotg;
+ 	hcd_to_ehci(hcd)->caps = fotg->base;
++	/* fotg210-core already powers the PHY. */
++	hcd->skip_phy_initialization = 1;
+ 
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0) {
+diff --git a/drivers/usb/fotg210/fotg210.h b/drivers/usb/fotg210/fotg210.h
+index aab0f0300..181d3df7b 100644
+--- a/drivers/usb/fotg210/fotg210.h
++++ b/drivers/usb/fotg210/fotg210.h
+@@ -19,6 +19,7 @@ struct fotg210 {
+ 	enum gemini_port port;
+ 	enum usb_dr_mode mode;
+ 	bool is_fotg210;
++	bool is_gm8136;
+ };
+ 
+ void fotg210_vbus(struct fotg210 *fotg, bool enable);

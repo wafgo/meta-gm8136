@@ -1,0 +1,39 @@
+From c73a88d6753569a1171f47f6b9358d73f4b8572a Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Fri, 18 Dec 2026 12:16:04 +0100
+Subject: [PATCH 31/42] dt-bindings: gpio: faraday,ftgpio010: add Grain Media
+ GM8136
+
+The Grain Media GM8136 camera SoC has two FTGPIO010 blocks.  Allow
+gpio-line-names for board-level GPIO documentation.  The existing driver
+works with them; tested on a TriVision camera, where GPIOs drive the
+Ethernet PHY reset, LEDs and buttons.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ Documentation/devicetree/bindings/gpio/faraday,ftgpio010.yaml | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/gpio/faraday,ftgpio010.yaml b/Documentation/devicetree/bindings/gpio/faraday,ftgpio010.yaml
+index 3a6a47f12..d92e64f2b 100644
+--- a/Documentation/devicetree/bindings/gpio/faraday,ftgpio010.yaml
++++ b/Documentation/devicetree/bindings/gpio/faraday,ftgpio010.yaml
+@@ -15,6 +15,9 @@ properties:
+       - items:
+           - const: cortina,gemini-gpio
+           - const: faraday,ftgpio010
++      - items:
++          - const: grainmedia,gm8136-gpio
++          - const: faraday,ftgpio010
+       - items:
+           - const: moxa,moxart-gpio
+           - const: faraday,ftgpio010
+@@ -34,6 +37,7 @@ properties:
+     description: Should contain the interrupt line for the GPIO block
+ 
+   gpio-controller: true
++  gpio-line-names: true
+   "#gpio-cells":
+     const: 2
+ 

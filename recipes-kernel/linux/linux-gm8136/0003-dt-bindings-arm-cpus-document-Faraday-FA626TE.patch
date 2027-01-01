@@ -1,0 +1,25 @@
+From a0f06d8216bc8a54cbf1be5f2f95217563b51a41 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 21:56:17 +0100
+Subject: [PATCH 03/42] dt-bindings: arm: cpus: document Faraday FA626TE
+
+The FA626TE is the ARMv5TE core in the Grain Media GM8136 SoC.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ Documentation/devicetree/bindings/arm/cpus.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/arm/cpus.yaml b/Documentation/devicetree/bindings/arm/cpus.yaml
+index 96136b70d..dc5255bdb 100644
+--- a/Documentation/devicetree/bindings/arm/cpus.yaml
++++ b/Documentation/devicetree/bindings/arm/cpus.yaml
+@@ -195,6 +195,7 @@ properties:
+           - cavium,thunder
+           - cavium,thunder2
+           - faraday,fa526
++          - faraday,fa626te
+           - intel,sa110
+           - intel,sa1100
+           - marvell,feroceon

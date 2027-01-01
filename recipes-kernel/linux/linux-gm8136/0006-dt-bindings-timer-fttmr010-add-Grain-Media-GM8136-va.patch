@@ -1,0 +1,28 @@
+From 567c9dda13c960688d66fcef7b9f5fce33dfffc6 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 21:56:18 +0100
+Subject: [PATCH 06/42] dt-bindings: timer: fttmr010: add Grain Media GM8136
+ variant
+
+On the GM8136 the interrupt mask bits are active high and the status
+register is cleared by writing 1.  The new compatible selects this
+behavior.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ Documentation/devicetree/bindings/timer/faraday,fttmr010.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/timer/faraday,fttmr010.yaml b/Documentation/devicetree/bindings/timer/faraday,fttmr010.yaml
+index e93c20243..1255f6ffc 100644
+--- a/Documentation/devicetree/bindings/timer/faraday,fttmr010.yaml
++++ b/Documentation/devicetree/bindings/timer/faraday,fttmr010.yaml
+@@ -24,6 +24,7 @@ properties:
+           - aspeed,ast2400-timer
+           - aspeed,ast2500-timer
+           - aspeed,ast2600-timer
++          - grainmedia,gm8136-timer
+           - cortina,gemini-timer
+           - faraday,fttmr010
+ 

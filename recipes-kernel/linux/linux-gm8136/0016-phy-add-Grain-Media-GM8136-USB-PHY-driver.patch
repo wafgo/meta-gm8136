@@ -1,0 +1,202 @@
+From 1640d493173e33390d7ec7541f1ec032cf8cac0f Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Fri, 18 Dec 2026 12:20:17 +0100
+Subject: [PATCH 16/42] phy: add Grain Media GM8136 USB PHY driver
+
+The FOTG210 controller hangs the bus when it is accessed before its PHY
+is set up and clocked.  Tested on a TriVision camera with a mt7601u WLAN
+stick in host mode.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ MAINTAINERS                  |   1 +
+ drivers/phy/Kconfig          |  13 ++++
+ drivers/phy/Makefile         |   1 +
+ drivers/phy/phy-gm8136-usb.c | 129 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 144 insertions(+)
+ create mode 100644 drivers/phy/phy-gm8136-usb.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index b3f2d2afd..4acf3981f 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -11544,6 +11544,7 @@ F:	arch/arm/boot/dts/grainmedia/
+ F:	arch/arm/mach-grainmedia/
+ F:	drivers/clk/clk-gm8136.c
+ F:	drivers/irqchip/irq-ftintc030.c
++F:	drivers/phy/phy-gm8136-usb.c
+ F:	drivers/pinctrl/pinctrl-gm8136.c
+ F:	include/dt-bindings/clock/grainmedia,gm8136-pmu.h
+ F:	include/dt-bindings/reset/grainmedia,gm8136-pmu.h
+diff --git a/drivers/phy/Kconfig b/drivers/phy/Kconfig
+index d151c0529..f8b4b9330 100644
+--- a/drivers/phy/Kconfig
++++ b/drivers/phy/Kconfig
+@@ -91,6 +91,19 @@ config PHY_ECONET_PCIE
+ 	  callback for PCIe GEN1 and GEN2 ports. This PHY is found on
+ 	  EcoNet SoCs including EN751221 and EN7528.
+ 
++config PHY_GM8136_USB
++	tristate "Grain Media GM8136 USB PHY driver"
++	depends on ARCH_GM8136 || COMPILE_TEST
++	depends on OF
++	select GENERIC_PHY
++	select MFD_SYSCON
++	help
++	  Enable this to support the USB 2.0 PHY of the Grain Media GM8136
++	  SoC.  The PHY is set up through the PMU and is used by the FOTG210
++	  USB controller, which cannot be accessed before the PHY is clocked.
++
++	  If unsure and building for GM8136, say Y.
++
+ config PHY_GOOGLE_USB
+ 	tristate "Google Tensor SoC USB PHY driver"
+ 	depends on ARCH_GOOGLE || COMPILE_TEST
+diff --git a/drivers/phy/Makefile b/drivers/phy/Makefile
+index c6dd02003..b316a007b 100644
+--- a/drivers/phy/Makefile
++++ b/drivers/phy/Makefile
+@@ -11,6 +11,7 @@ obj-$(CONFIG_PHY_AIROHA_PCIE)		+= phy-airoha-pcie.o
+ obj-$(CONFIG_PHY_CAN_TRANSCEIVER)	+= phy-can-transceiver.o
+ obj-$(CONFIG_PHY_ECONET_PCIE)		+= phy-econet-pcie.o
+ obj-$(CONFIG_PHY_EYEQ5_ETH)		+= phy-eyeq5-eth.o
++obj-$(CONFIG_PHY_GM8136_USB)		+= phy-gm8136-usb.o
+ obj-$(CONFIG_PHY_GOOGLE_USB)		+= phy-google-usb.o
+ obj-$(CONFIG_USB_LGM_PHY)		+= phy-lgm-usb.o
+ obj-$(CONFIG_PHY_LPC18XX_USB_OTG)	+= phy-lpc18xx-usb-otg.o
+diff --git a/drivers/phy/phy-gm8136-usb.c b/drivers/phy/phy-gm8136-usb.c
+new file mode 100644
+index 000000000..f3a9a8d84
+--- /dev/null
++++ b/drivers/phy/phy-gm8136-usb.c
+@@ -0,0 +1,129 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * USB 2.0 PHY of the Grain Media GM8136 SoC.  The PHY is controlled through
++ * a register in the PMU.
++ */
++
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++#define GM8136_PMU_ID			0x00
++#define GM8136_PMU_OTG_PHY_CTRL		0xc0
++
++/* PHY setting from the vendor SDK */
++#define GM8136_OTG_PHY_CTRL_INIT	0x0ff8037b
++#define GM8136_OTG_PHY_CTRL_BGA_TUNE	GENMASK(27, 24)
++
++struct gm8136_usb_phy {
++	struct regmap *map;
++	struct clk *clk;
++};
++
++static int gm8136_usb_phy_init(struct phy *phy)
++{
++	struct gm8136_usb_phy *priv = phy_get_drvdata(phy);
++	u32 val = GM8136_OTG_PHY_CTRL_INIT;
++	unsigned int pkg;
++	int ret;
++
++	ret = regmap_read(priv->map, GM8136_PMU_ID, &pkg);
++	if (ret)
++		return ret;
++
++	/* LQFP packages do not bond out the BGA PHY tuning bits. */
++	pkg = (pkg >> 2) & 0x1f;
++	if (pkg == 0x04 || pkg == 0x10 || pkg == 0x14)
++		val &= ~GM8136_OTG_PHY_CTRL_BGA_TUNE;
++
++	return regmap_write(priv->map, GM8136_PMU_OTG_PHY_CTRL, val);
++}
++
++static int gm8136_usb_phy_power_on(struct phy *phy)
++{
++	struct gm8136_usb_phy *priv = phy_get_drvdata(phy);
++	int ret;
++
++	ret = clk_prepare_enable(priv->clk);
++	if (ret)
++		return ret;
++
++	/* The controller hangs the bus if it is accessed before this. */
++	usleep_range(5000, 6000);
++
++	return 0;
++}
++
++static int gm8136_usb_phy_power_off(struct phy *phy)
++{
++	struct gm8136_usb_phy *priv = phy_get_drvdata(phy);
++
++	clk_disable_unprepare(priv->clk);
++
++	return 0;
++}
++
++static const struct phy_ops gm8136_usb_phy_ops = {
++	.init = gm8136_usb_phy_init,
++	.power_on = gm8136_usb_phy_power_on,
++	.power_off = gm8136_usb_phy_power_off,
++	.owner = THIS_MODULE,
++};
++
++static int gm8136_usb_phy_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct phy_provider *provider;
++	struct gm8136_usb_phy *priv;
++	struct phy *phy;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->map = syscon_node_to_regmap(dev->parent->of_node);
++	if (IS_ERR(priv->map))
++		return dev_err_probe(dev, PTR_ERR(priv->map),
++				     "no PMU regmap\n");
++
++	priv->clk = devm_clk_get(dev, NULL);
++	if (IS_ERR(priv->clk))
++		return dev_err_probe(dev, PTR_ERR(priv->clk),
++				     "failed to get clock\n");
++
++	phy = devm_phy_create(dev, NULL, &gm8136_usb_phy_ops);
++	if (IS_ERR(phy))
++		return dev_err_probe(dev, PTR_ERR(phy),
++				     "failed to create PHY\n");
++
++	phy_set_drvdata(phy, priv);
++
++	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
++
++	return PTR_ERR_OR_ZERO(provider);
++}
++
++static const struct of_device_id gm8136_usb_phy_of_match[] = {
++	{ .compatible = "grainmedia,gm8136-usb-phy" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gm8136_usb_phy_of_match);
++
++static struct platform_driver gm8136_usb_phy_driver = {
++	.probe = gm8136_usb_phy_probe,
++	.driver = {
++		.name = "gm8136-usb-phy",
++		.of_match_table = gm8136_usb_phy_of_match,
++	},
++};
++module_platform_driver(gm8136_usb_phy_driver);
++
++MODULE_DESCRIPTION("Grain Media GM8136 USB PHY driver");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,596 @@
+From 37af863a54c12dca5661e4604cae79d36ef0dc51 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 21:56:18 +0100
+Subject: [PATCH 08/42] ARM: add Faraday FA626TE processor support
+
+The FA626TE is Faraday's ARMv5TE core in the Grain Media GM8136.  It
+uses the FA526 cache and MMU operations, so add it to proc-fa526.S with
+its own setup.  The ARM926 code cannot be used because its
+test-and-clean loop hangs this core.
+
+The cache type register reports 32 byte lines and a 32 KiB data cache,
+while cache-fa.S assumes 16 byte lines.  Build cache-fa.S a second time
+with these values for the FA626TE.  The 32 byte lines also fit the v4wb
+TLB and copypage code.
+
+WFI does not wake the core on an IRQ that is masked in CPSR, so idle
+returns at once like on the FA526.  Like the FA526 it needs the prefetch
+flush for isb().
+
+Tested on a TriVision camera up to the initramfs shell.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ arch/arm/Kconfig.platforms        |  3 +-
+ arch/arm/Makefile                 |  1 +
+ arch/arm/include/asm/barrier.h    |  2 +-
+ arch/arm/include/asm/glue-cache.h |  8 +++
+ arch/arm/include/asm/glue-proc.h  |  9 +++
+ arch/arm/mm/Kconfig               | 20 ++++++-
+ arch/arm/mm/Makefile              |  2 +
+ arch/arm/mm/cache-fa.S            | 55 +++++++++---------
+ arch/arm/mm/cache-fa626te.S       | 10 ++++
+ arch/arm/mm/cache.c               | 28 ++++++++++
+ arch/arm/mm/proc-fa526.S          | 93 ++++++++++++++++++++++++++++++-
+ arch/arm/mm/proc.c                |  2 +-
+ 12 files changed, 201 insertions(+), 32 deletions(-)
+ create mode 100644 arch/arm/mm/cache-fa626te.S
+
+diff --git a/arch/arm/Kconfig.platforms b/arch/arm/Kconfig.platforms
+index 2e118b65f..61ef1ec4f 100644
+--- a/arch/arm/Kconfig.platforms
++++ b/arch/arm/Kconfig.platforms
+@@ -25,7 +25,8 @@ config ARCH_MULTI_V5
+ 	select ARCH_MULTI_V4_V5
+ 	select CPU_ARM926T if !(CPU_ARM946E || CPU_ARM1020 || \
+ 		CPU_ARM1020E || CPU_ARM1022 || CPU_ARM1026 || \
+-		CPU_XSCALE || CPU_XSC3 || CPU_MOHAWK || CPU_FEROCEON)
++		CPU_XSCALE || CPU_XSC3 || CPU_MOHAWK || CPU_FEROCEON || \
++		CPU_FA626TE)
+ 
+ config ARCH_MULTI_V4_V5
+ 	bool
+diff --git a/arch/arm/Makefile b/arch/arm/Makefile
+index 573813ef5..fca349d03 100644
+--- a/arch/arm/Makefile
++++ b/arch/arm/Makefile
+@@ -101,6 +101,7 @@ tune-$(CONFIG_CPU_ARM922T)	:=-mtune=arm9tdmi
+ tune-$(CONFIG_CPU_ARM925T)	:=-mtune=arm9tdmi
+ tune-$(CONFIG_CPU_ARM926T)	:=-mtune=arm9tdmi
+ tune-$(CONFIG_CPU_FA526)	:=-mtune=arm9tdmi
++tune-$(CONFIG_CPU_FA626TE)	:=-mtune=arm9tdmi
+ tune-$(CONFIG_CPU_SA110)	:=-mtune=strongarm110
+ tune-$(CONFIG_CPU_SA1100)	:=-mtune=strongarm1100
+ tune-$(CONFIG_CPU_XSCALE)	:=-mtune=xscale
+diff --git a/arch/arm/include/asm/barrier.h b/arch/arm/include/asm/barrier.h
+index 83ae97c04..3fc5f5ef5 100644
+--- a/arch/arm/include/asm/barrier.h
++++ b/arch/arm/include/asm/barrier.h
+@@ -32,7 +32,7 @@
+ 				    : : "r" (0) : "memory")
+ #define dmb(x) __asm__ __volatile__ ("mcr p15, 0, %0, c7, c10, 5" \
+ 				    : : "r" (0) : "memory")
+-#elif defined(CONFIG_CPU_FA526)
++#elif defined(CONFIG_CPU_FA526) || defined(CONFIG_CPU_FA626TE)
+ #define isb(x) __asm__ __volatile__ ("mcr p15, 0, %0, c7, c5, 4" \
+ 				    : : "r" (0) : "memory")
+ #define dsb(x) __asm__ __volatile__ ("mcr p15, 0, %0, c7, c10, 4" \
+diff --git a/arch/arm/include/asm/glue-cache.h b/arch/arm/include/asm/glue-cache.h
+index 4186fbf73..49d184314 100644
+--- a/arch/arm/include/asm/glue-cache.h
++++ b/arch/arm/include/asm/glue-cache.h
+@@ -38,6 +38,14 @@
+ # endif
+ #endif
+ 
++#if defined(CONFIG_CPU_FA626TE)
++# ifdef _CACHE
++#  define MULTI_CACHE 1
++# else
++#  define _CACHE fa626te
++# endif
++#endif
++
+ #if defined(CONFIG_CPU_ARM926T)
+ # ifdef _CACHE
+ #  define MULTI_CACHE 1
+diff --git a/arch/arm/include/asm/glue-proc.h b/arch/arm/include/asm/glue-proc.h
+index 52df74aa3..215d1ec21 100644
+--- a/arch/arm/include/asm/glue-proc.h
++++ b/arch/arm/include/asm/glue-proc.h
+@@ -83,6 +83,15 @@
+ # endif
+ #endif
+ 
++#ifdef CONFIG_CPU_FA626TE
++# ifdef CPU_NAME
++#  undef  MULTI_CPU
++#  define MULTI_CPU
++# else
++#  define CPU_NAME cpu_fa626te
++# endif
++#endif
++
+ #ifdef CONFIG_CPU_ARM925T
+ # ifdef CPU_NAME
+ #  undef  MULTI_CPU
+diff --git a/arch/arm/mm/Kconfig b/arch/arm/mm/Kconfig
+index 41d7b495e..931eb93b3 100644
+--- a/arch/arm/mm/Kconfig
++++ b/arch/arm/mm/Kconfig
+@@ -168,6 +168,19 @@ config CPU_FA526
+ 	  Say Y if you want support for the FA526 processor.
+ 	  Otherwise, say N.
+ 
++# FA626TE
++config CPU_FA626TE
++	bool
++	select CPU_32v5
++	select CPU_ABRT_EV5T
++	select CPU_CACHE_FA626TE
++	select CPU_CACHE_VIVT
++	select CPU_COPY_V4WB if MMU
++	select CPU_CP15_MMU
++	select CPU_PABRT_LEGACY
++	select CPU_THUMB_CAPABLE
++	select CPU_TLB_V4WBI if MMU
++
+ # ARM940T
+ config CPU_ARM940T
+ 	bool
+@@ -570,6 +583,9 @@ config CPU_CACHE_VIPT
+ config CPU_CACHE_FA
+ 	bool
+ 
++config CPU_CACHE_FA626TE
++	bool
++
+ config CPU_CACHE_V7M
+ 	bool
+ 
+@@ -846,7 +862,7 @@ config CPU_DCACHE_SIZE
+ 
+ config CPU_DCACHE_WRITETHROUGH
+ 	bool "Force write through D-cache"
+-	depends on (CPU_ARM740T || CPU_ARM920T || CPU_ARM922T || CPU_ARM925T || CPU_ARM926T || CPU_ARM940T || CPU_ARM946E || CPU_ARM1020 || CPU_FA526) && !CPU_DCACHE_DISABLE
++	depends on (CPU_ARM740T || CPU_ARM920T || CPU_ARM922T || CPU_ARM925T || CPU_ARM926T || CPU_ARM940T || CPU_ARM946E || CPU_ARM1020 || CPU_FA526 || CPU_FA626TE) && !CPU_DCACHE_DISABLE
+ 	default y if CPU_ARM925T
+ 	help
+ 	  Say Y here to use the data cache in writethrough mode. Unless you
+@@ -861,7 +877,7 @@ config CPU_CACHE_ROUND_ROBIN
+ 
+ config CPU_BPREDICT_DISABLE
+ 	bool "Disable branch prediction"
+-	depends on CPU_ARM1020 || CPU_V6 || CPU_V6K || CPU_MOHAWK || CPU_XSC3 || CPU_V7 || CPU_FA526 || CPU_V7M
++	depends on CPU_ARM1020 || CPU_V6 || CPU_V6K || CPU_MOHAWK || CPU_XSC3 || CPU_V7 || CPU_FA526 || CPU_FA626TE || CPU_V7M
+ 	help
+ 	  Say Y here to disable branch prediction.  If unsure, say N.
+ 
+diff --git a/arch/arm/mm/Makefile b/arch/arm/mm/Makefile
+index 1e2201013..e49a1e28f 100644
+--- a/arch/arm/mm/Makefile
++++ b/arch/arm/mm/Makefile
+@@ -42,6 +42,7 @@ obj-$(CONFIG_CPU_CACHE_V4WB)	+= cache-v4wb.o
+ obj-$(CONFIG_CPU_CACHE_V6)	+= cache-v6.o
+ obj-$(CONFIG_CPU_CACHE_V7)	+= cache-v7.o
+ obj-$(CONFIG_CPU_CACHE_FA)	+= cache-fa.o
++obj-$(CONFIG_CPU_CACHE_FA626TE)	+= cache-fa626te.o
+ obj-$(CONFIG_CPU_CACHE_NOP)	+= cache-nop.o
+ obj-$(CONFIG_CPU_CACHE_V7M)	+= cache-v7m.o
+ obj-y				+= cache.o
+@@ -75,6 +76,7 @@ obj-$(CONFIG_CPU_ARM926T)	+= proc-arm926.o
+ obj-$(CONFIG_CPU_ARM940T)	+= proc-arm940.o
+ obj-$(CONFIG_CPU_ARM946E)	+= proc-arm946.o
+ obj-$(CONFIG_CPU_FA526)		+= proc-fa526.o
++obj-$(CONFIG_CPU_FA626TE)	+= proc-fa526.o
+ obj-$(CONFIG_CPU_ARM1020)	+= proc-arm1020.o
+ obj-$(CONFIG_CPU_ARM1020E)	+= proc-arm1020e.o
+ obj-$(CONFIG_CPU_ARM1022)	+= proc-arm1022.o
+diff --git a/arch/arm/mm/cache-fa.S b/arch/arm/mm/cache-fa.S
+index e16417995..785e0ec27 100644
+--- a/arch/arm/mm/cache-fa.S
++++ b/arch/arm/mm/cache-fa.S
+@@ -18,6 +18,10 @@
+ 
+ #include "proc-macros.S"
+ 
++/* cache-fa626te.S builds this file again for 32 byte cache lines. */
++#ifndef FA_SYM
++#define FA_SYM(name)	fa_##name
++
+ /*
+  * The size of one data cache line.
+  */
+@@ -31,6 +35,7 @@
+ #else
+ #define CACHE_DSIZE	16384 
+ #endif 
++#endif
+ 
+ /* FIXME: put optimal value here. Current one is just estimation */
+ #define CACHE_DLIMIT	(CACHE_DSIZE * 2)
+@@ -40,11 +45,11 @@
+  *
+  *	Unconditionally clean and invalidate the entire icache.
+  */
+-SYM_TYPED_FUNC_START(fa_flush_icache_all)
++SYM_TYPED_FUNC_START(FA_SYM(flush_icache_all))
+ 	mov	r0, #0
+ 	mcr	p15, 0, r0, c7, c5, 0		@ invalidate I cache
+ 	ret	lr
+-SYM_FUNC_END(fa_flush_icache_all)
++SYM_FUNC_END(FA_SYM(flush_icache_all))
+ 
+ /*
+  *	flush_user_cache_all()
+@@ -52,14 +57,14 @@ SYM_FUNC_END(fa_flush_icache_all)
+  *	Clean and invalidate all cache entries in a particular address
+  *	space.
+  */
+-SYM_FUNC_ALIAS(fa_flush_user_cache_all, fa_flush_kern_cache_all)
++SYM_FUNC_ALIAS(FA_SYM(flush_user_cache_all), FA_SYM(flush_kern_cache_all))
+ 
+ /*
+  *	flush_kern_cache_all()
+  *
+  *	Clean and invalidate the entire cache.
+  */
+-SYM_TYPED_FUNC_START(fa_flush_kern_cache_all)
++SYM_TYPED_FUNC_START(FA_SYM(flush_kern_cache_all))
+ 	mov	ip, #0
+ 	mov	r2, #VM_EXEC
+ __flush_whole_cache:
+@@ -70,7 +75,7 @@ __flush_whole_cache:
+ 	mcrne	p15, 0, ip, c7, c10, 4		@ drain write buffer
+ 	mcrne	p15, 0, ip, c7, c5, 4		@ prefetch flush
+ 	ret	lr
+-SYM_FUNC_END(fa_flush_kern_cache_all)
++SYM_FUNC_END(FA_SYM(flush_kern_cache_all))
+ 
+ /*
+  *	flush_user_cache_range(start, end, flags)
+@@ -82,7 +87,7 @@ SYM_FUNC_END(fa_flush_kern_cache_all)
+  *	- end	- end address (exclusive, page aligned)
+  *	- flags	- vma_area_struct flags describing address space
+  */
+-SYM_TYPED_FUNC_START(fa_flush_user_cache_range)
++SYM_TYPED_FUNC_START(FA_SYM(flush_user_cache_range))
+ 	mov	ip, #0
+ 	sub	r3, r1, r0			@ calculate total size
+ 	cmp	r3, #CACHE_DLIMIT		@ total size >= limit?
+@@ -99,7 +104,7 @@ SYM_TYPED_FUNC_START(fa_flush_user_cache_range)
+ 	mcrne	p15, 0, ip, c7, c10, 4		@ data write barrier
+ 	mcrne	p15, 0, ip, c7, c5, 4		@ prefetch flush
+ 	ret	lr
+-SYM_FUNC_END(fa_flush_user_cache_range)
++SYM_FUNC_END(FA_SYM(flush_user_cache_range))
+ 
+ /*
+  *	coherent_kern_range(start, end)
+@@ -111,11 +116,11 @@ SYM_FUNC_END(fa_flush_user_cache_range)
+  *	- start  - virtual start address
+  *	- end	 - virtual end address
+  */
+-SYM_TYPED_FUNC_START(fa_coherent_kern_range)
++SYM_TYPED_FUNC_START(FA_SYM(coherent_kern_range))
+ #ifdef CONFIG_CFI /* Fallthrough if !CFI */
+-	b	fa_coherent_user_range
++	b	FA_SYM(coherent_user_range)
+ #endif
+-SYM_FUNC_END(fa_coherent_kern_range)
++SYM_FUNC_END(FA_SYM(coherent_kern_range))
+ 
+ /*
+  *	coherent_user_range(start, end)
+@@ -127,7 +132,7 @@ SYM_FUNC_END(fa_coherent_kern_range)
+  *	- start  - virtual start address
+  *	- end	 - virtual end address
+  */
+-SYM_TYPED_FUNC_START(fa_coherent_user_range)
++SYM_TYPED_FUNC_START(FA_SYM(coherent_user_range))
+ 	bic	r0, r0, #CACHE_DLINESIZE - 1
+ 1:	mcr	p15, 0, r0, c7, c14, 1		@ clean and invalidate D entry
+ 	mcr	p15, 0, r0, c7, c5, 1		@ invalidate I entry
+@@ -139,7 +144,7 @@ SYM_TYPED_FUNC_START(fa_coherent_user_range)
+ 	mcr	p15, 0, r0, c7, c10, 4		@ drain write buffer
+ 	mcr	p15, 0, r0, c7, c5, 4		@ prefetch flush
+ 	ret	lr
+-SYM_FUNC_END(fa_coherent_user_range)
++SYM_FUNC_END(FA_SYM(coherent_user_range))
+ 
+ /*
+  *	flush_kern_dcache_area(void *addr, size_t size)
+@@ -150,7 +155,7 @@ SYM_FUNC_END(fa_coherent_user_range)
+  *	- addr	- kernel address
+  *	- size	- size of region
+  */
+-SYM_TYPED_FUNC_START(fa_flush_kern_dcache_area)
++SYM_TYPED_FUNC_START(FA_SYM(flush_kern_dcache_area))
+ 	add	r1, r0, r1
+ 1:	mcr	p15, 0, r0, c7, c14, 1		@ clean & invalidate D line
+ 	add	r0, r0, #CACHE_DLINESIZE
+@@ -160,7 +165,7 @@ SYM_TYPED_FUNC_START(fa_flush_kern_dcache_area)
+ 	mcr	p15, 0, r0, c7, c5, 0		@ invalidate I cache
+ 	mcr	p15, 0, r0, c7, c10, 4		@ drain write buffer
+ 	ret	lr
+-SYM_FUNC_END(fa_flush_kern_dcache_area)
++SYM_FUNC_END(FA_SYM(flush_kern_dcache_area))
+ 
+ /*
+  *	dma_inv_range(start, end)
+@@ -173,7 +178,7 @@ SYM_FUNC_END(fa_flush_kern_dcache_area)
+  *	- start  - virtual start address
+  *	- end	 - virtual end address
+  */
+-fa_dma_inv_range:
++FA_SYM(dma_inv_range):
+ 	tst	r0, #CACHE_DLINESIZE - 1
+ 	bic	r0, r0, #CACHE_DLINESIZE - 1
+ 	mcrne	p15, 0, r0, c7, c14, 1		@ clean & invalidate D entry
+@@ -196,7 +201,7 @@ fa_dma_inv_range:
+  *	- start  - virtual start address
+  *	- end	 - virtual end address
+  */
+-fa_dma_clean_range:
++FA_SYM(dma_clean_range):
+ 	bic	r0, r0, #CACHE_DLINESIZE - 1
+ 1:	mcr	p15, 0, r0, c7, c10, 1		@ clean D entry
+ 	add	r0, r0, #CACHE_DLINESIZE
+@@ -211,7 +216,7 @@ fa_dma_clean_range:
+  *	- start   - virtual start address of region
+  *	- end     - virtual end address of region
+  */
+-SYM_TYPED_FUNC_START(fa_dma_flush_range)
++SYM_TYPED_FUNC_START(FA_SYM(dma_flush_range))
+ 	bic	r0, r0, #CACHE_DLINESIZE - 1
+ 1:	mcr	p15, 0, r0, c7, c14, 1		@ clean & invalidate D entry
+ 	add	r0, r0, #CACHE_DLINESIZE
+@@ -220,7 +225,7 @@ SYM_TYPED_FUNC_START(fa_dma_flush_range)
+ 	mov	r0, #0	
+ 	mcr	p15, 0, r0, c7, c10, 4		@ drain write buffer
+ 	ret	lr
+-SYM_FUNC_END(fa_dma_flush_range)
++SYM_FUNC_END(FA_SYM(dma_flush_range))
+ 
+ /*
+  *	dma_map_area(start, size, dir)
+@@ -228,13 +233,13 @@ SYM_FUNC_END(fa_dma_flush_range)
+  *	- size	- size of region
+  *	- dir	- DMA direction
+  */
+-SYM_TYPED_FUNC_START(fa_dma_map_area)
++SYM_TYPED_FUNC_START(FA_SYM(dma_map_area))
+ 	add	r1, r1, r0
+ 	cmp	r2, #DMA_TO_DEVICE
+-	beq	fa_dma_clean_range
+-	bcs	fa_dma_inv_range
+-	b	fa_dma_flush_range
+-SYM_FUNC_END(fa_dma_map_area)
++	beq	FA_SYM(dma_clean_range)
++	bcs	FA_SYM(dma_inv_range)
++	b	FA_SYM(dma_flush_range)
++SYM_FUNC_END(FA_SYM(dma_map_area))
+ 
+ /*
+  *	dma_unmap_area(start, size, dir)
+@@ -242,6 +247,6 @@ SYM_FUNC_END(fa_dma_map_area)
+  *	- size	- size of region
+  *	- dir	- DMA direction
+  */
+-SYM_TYPED_FUNC_START(fa_dma_unmap_area)
++SYM_TYPED_FUNC_START(FA_SYM(dma_unmap_area))
+ 	ret	lr
+-SYM_FUNC_END(fa_dma_unmap_area)
++SYM_FUNC_END(FA_SYM(dma_unmap_area))
+diff --git a/arch/arm/mm/cache-fa626te.S b/arch/arm/mm/cache-fa626te.S
+new file mode 100644
+index 000000000..12b5cd76c
+--- /dev/null
++++ b/arch/arm/mm/cache-fa626te.S
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The FA626TE uses the FA526 cache operations, but with 32 byte lines and
++ * a 32 KiB data cache.
++ */
++#define FA_SYM(name)	fa626te_##name
++#define CACHE_DLINESIZE	32
++#define CACHE_DSIZE	32768
++
++#include "cache-fa.S"
+diff --git a/arch/arm/mm/cache.c b/arch/arm/mm/cache.c
+index e6fbc599c..ad8f23f47 100644
+--- a/arch/arm/mm/cache.c
++++ b/arch/arm/mm/cache.c
+@@ -118,6 +118,34 @@ struct cpu_cache_fns fa_cache_fns __initconst = {
+ };
+ #endif
+ 
++/* Faraday FA626TE cache */
++#ifdef CONFIG_CPU_CACHE_FA626TE
++void fa626te_flush_icache_all(void);
++void fa626te_flush_kern_cache_all(void);
++void fa626te_flush_user_cache_all(void);
++void fa626te_flush_user_cache_range(unsigned long, unsigned long, unsigned int);
++void fa626te_coherent_kern_range(unsigned long, unsigned long);
++int fa626te_coherent_user_range(unsigned long, unsigned long);
++void fa626te_flush_kern_dcache_area(void *, size_t);
++void fa626te_dma_map_area(const void *, size_t, int);
++void fa626te_dma_unmap_area(const void *, size_t, int);
++void fa626te_dma_flush_range(const void *, const void *);
++
++struct cpu_cache_fns fa626te_cache_fns __initconst = {
++	.flush_icache_all = fa626te_flush_icache_all,
++	.flush_kern_all = fa626te_flush_kern_cache_all,
++	.flush_kern_louis = fa626te_flush_kern_cache_all,
++	.flush_user_all = fa626te_flush_user_cache_all,
++	.flush_user_range = fa626te_flush_user_cache_range,
++	.coherent_kern_range = fa626te_coherent_kern_range,
++	.coherent_user_range = fa626te_coherent_user_range,
++	.flush_kern_dcache_area = fa626te_flush_kern_dcache_area,
++	.dma_map_area = fa626te_dma_map_area,
++	.dma_unmap_area = fa626te_dma_unmap_area,
++	.dma_flush_range = fa626te_dma_flush_range,
++};
++#endif
++
+ #ifdef CONFIG_CPU_CACHE_V6
+ void v6_flush_icache_all(void);
+ void v6_flush_kern_cache_all(void);
+diff --git a/arch/arm/mm/proc-fa526.S b/arch/arm/mm/proc-fa526.S
+index 7c16ccac8..231794657 100644
+--- a/arch/arm/mm/proc-fa526.S
++++ b/arch/arm/mm/proc-fa526.S
+@@ -1,13 +1,14 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ /*
+- *  linux/arch/arm/mm/proc-fa526.S: MMU functions for FA526
++ *  linux/arch/arm/mm/proc-fa526.S: MMU functions for FA526 and FA626TE
+  *
+  *  Written by : Luke Lee
+  *  Copyright (C) 2005 Faraday Corp.
+  *  Copyright (C) 2008-2009 Paulius Zaleckas <paulius.zaleckas@teltonika.lt>
+  *
+  * These are the low level assembler for performing cache and TLB
+- * functions on the fa526.
++ * functions on the fa526.  The ARMv5TE FA626TE shares them, except for
++ * the idle and setup code.
+  */
+ #include <linux/linkage.h>
+ #include <linux/init.h>
+@@ -136,6 +137,21 @@ SYM_TYPED_FUNC_START(cpu_fa526_set_pte_ext)
+ 	ret	lr
+ SYM_FUNC_END(cpu_fa526_set_pte_ext)
+ 
++#ifdef CONFIG_CPU_FA626TE
++/*
++ * WFI does not wake the FA626TE on an IRQ that is masked in CPSR, so it
++ * idles by returning at once like the FA526.
++ */
++	globl_equ	cpu_fa626te_do_idle,		cpu_fa526_do_idle
++	globl_equ	cpu_fa626te_proc_init,		cpu_fa526_proc_init
++	globl_equ	cpu_fa626te_proc_fin,		cpu_fa526_proc_fin
++	globl_equ	cpu_fa626te_reset,		cpu_fa526_reset
++	globl_equ	cpu_fa626te_dcache_clean_area,	cpu_fa526_dcache_clean_area
++	globl_equ	cpu_fa626te_switch_mm,		cpu_fa526_switch_mm
++	globl_equ	cpu_fa626te_set_pte_ext,	cpu_fa526_set_pte_ext
++#endif
++
++#ifdef CONFIG_CPU_FA526
+ 	.type	__fa526_setup, #function
+ __fa526_setup:
+ 	/* On return of this routine, r0 must carry correct flags for CFG register */
+@@ -177,22 +193,67 @@ fa526_cr1_clear:
+ 	.word	0x3f3f
+ fa526_cr1_set:
+ 	.word	0x397D
++#endif
++
++#ifdef CONFIG_CPU_FA626TE
++	.type	__fa626te_setup, #function
++__fa626te_setup:
++	mov	r0, #0
++	mcr	p15, 0, r0, c7, c7		@ invalidate I,D caches
++	mcr	p15, 0, r0, c7, c10, 4		@ drain write buffer
++#ifdef CONFIG_MMU
++	mcr	p15, 0, r0, c8, c7		@ invalidate I,D TLBs
++#endif
++	mcr	p15, 0, r0, c7, c5, 6		@ invalidate BTB
++	adr	r5, fa626te_crval
++	ldmia	r5, {r5, r6}
++	mrc	p15, 0, r0, c1, c0		@ get control register
++	bic	r0, r0, r5
++	orr	r0, r0, r6
++#ifdef CONFIG_CPU_BPREDICT_DISABLE
++	bic	r0, r0, #CR_Z
++#endif
++	ret	lr
++	.size	__fa626te_setup, . - __fa626te_setup
++
++	/*
++	 *  R
++	 * .RVI ZFRS BLDP WCAM
++	 * .011 1001 ..11 1101
++	 */
++	.type	fa626te_crval, #object
++fa626te_crval:
++	crval	clear=0x00007f3f, mmuset=0x0000393d, ucset=0x0000193c
++#endif
+ 
+ 	__INITDATA
+ 
+ 	@ define struct processor (see <asm/proc-fns.h> and proc-macros.S)
++#ifdef CONFIG_CPU_FA526
+ 	define_processor_functions fa526, dabort=v4_early_abort, pabort=legacy_pabort
++#endif
++#ifdef CONFIG_CPU_FA626TE
++	define_processor_functions fa626te, dabort=v5t_early_abort, pabort=legacy_pabort
++#endif
+ 
+ 	.section ".rodata"
+ 
++#ifdef CONFIG_CPU_FA526
+ 	string	cpu_arch_name, "armv4"
+ 	string	cpu_elf_name, "v4"
+ 	string	cpu_fa526_name, "FA526"
++#endif
++#ifdef CONFIG_CPU_FA626TE
++	string	cpu_fa626te_arch_name, "armv5te"
++	string	cpu_fa626te_elf_name, "v5"
++	string	cpu_fa626te_name, "FA626TE"
++#endif
+ 
+ 	.align
+ 
+ 	.section ".proc.info.init", "a"
+ 
++#ifdef CONFIG_CPU_FA526
+ 	.type	__fa526_proc_info,#object
+ __fa526_proc_info:
+ 	.long	0x66015261
+@@ -217,3 +278,31 @@ __fa526_proc_info:
+ 	.long	fa_user_fns
+ 	.long	fa_cache_fns
+ 	.size	__fa526_proc_info, . - __fa526_proc_info
++#endif
++
++#ifdef CONFIG_CPU_FA626TE
++	.type	__fa626te_proc_info,#object
++__fa626te_proc_info:
++	.long	0x66056260			@ Faraday FA626TE (v5TE)
++	.long	0xff0ffff0
++	.long   PMD_TYPE_SECT | \
++		PMD_SECT_BUFFERABLE | \
++		PMD_SECT_CACHEABLE | \
++		PMD_BIT4 | \
++		PMD_SECT_AP_WRITE | \
++		PMD_SECT_AP_READ
++	.long   PMD_TYPE_SECT | \
++		PMD_BIT4 | \
++		PMD_SECT_AP_WRITE | \
++		PMD_SECT_AP_READ
++	initfn	__fa626te_setup, __fa626te_proc_info
++	.long	cpu_fa626te_arch_name
++	.long	cpu_fa626te_elf_name
++	.long	HWCAP_SWP|HWCAP_HALF|HWCAP_THUMB|HWCAP_FAST_MULT|HWCAP_EDSP
++	.long	cpu_fa626te_name
++	.long	fa626te_processor_functions
++	.long	v4wbi_tlb_fns
++	.long	v4wb_user_fns
++	.long	fa626te_cache_fns
++	.size	__fa626te_proc_info, . - __fa626te_proc_info
++#endif
+diff --git a/arch/arm/mm/proc.c b/arch/arm/mm/proc.c
+index 2027845ef..988c09bc8 100644
+--- a/arch/arm/mm/proc.c
++++ b/arch/arm/mm/proc.c
+@@ -184,7 +184,7 @@ void cpu_arm946_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm);
+ __ADDRESSABLE(cpu_arm946_switch_mm);
+ #endif
+ 
+-#ifdef CONFIG_CPU_FA526
++#if defined(CONFIG_CPU_FA526) || defined(CONFIG_CPU_FA626TE)
+ void cpu_fa526_proc_init(void);
+ __ADDRESSABLE(cpu_fa526_proc_init);
+ void cpu_fa526_proc_fin(void);

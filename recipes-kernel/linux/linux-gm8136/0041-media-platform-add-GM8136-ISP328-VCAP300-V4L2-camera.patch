@@ -1,0 +1,1245 @@
+From 0dd5c6be3c1ed10b97811125f8185686c503bd54 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Fri, 1 Jan 2027 16:04:46 +0100
+Subject: [PATCH 41/42] media: platform: add GM8136 ISP328 + VCAP300 V4L2
+ camera driver
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ .../dts/grainmedia/grainmedia-gm8136.dtsi     |   21 +
+ .../boot/dts/grainmedia/trivision-camera.dts  |   18 +
+ drivers/media/platform/Kconfig                |    1 +
+ drivers/media/platform/Makefile               |    1 +
+ drivers/media/platform/grainmedia/Kconfig     |   13 +
+ drivers/media/platform/grainmedia/Makefile    |    2 +
+ .../media/platform/grainmedia/gm8136-cam.c    | 1099 +++++++++++++++++
+ 7 files changed, 1155 insertions(+)
+ create mode 100644 drivers/media/platform/grainmedia/Kconfig
+ create mode 100644 drivers/media/platform/grainmedia/Makefile
+ create mode 100644 drivers/media/platform/grainmedia/gm8136-cam.c
+
+diff --git a/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi b/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
+index 130ee76b0..5c497c55e 100644
+--- a/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
++++ b/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
+@@ -205,6 +205,27 @@ usb0: usb@93000000 {
+ 			status = "disabled";
+ 		};
+ 
++		cam0: camera@93930000 {
++			compatible = "grainmedia,gm8136-cam";
++			reg = <0x93930000 0x4000>, <0x96100000 0x48000>;
++			reg-names = "isp", "vcap";
++			interrupts = <43 IRQ_TYPE_LEVEL_HIGH>,
++				     <32 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "isp", "vcap";
++			clocks = <&pmu GM8136_CLK_ISP_AXI>,
++				 <&pmu GM8136_CLK_ISP_AHB>,
++				 <&pmu GM8136_CLK_ISP_PIX>,
++				 <&pmu GM8136_CLK_ISP_CORE>,
++				 <&pmu GM8136_CLK_VCAP_AXI>;
++			clock-names = "isp_axi", "isp_ahb", "isp_pix",
++				      "isp_core", "vcap_axi";
++			resets = <&pmu GM8136_RESET_ISP>,
++				 <&pmu GM8136_RESET_VCAP>;
++			reset-names = "isp", "vcap";
++			grainmedia,pmu = <&pmu>;
++			status = "disabled";
++		};
++
+ 		intc: interrupt-controller@96000000 {
+ 			compatible = "grainmedia,gm8136-intc", "faraday,ftintc030";
+ 			reg = <0x96000000 0x1000>;
+diff --git a/arch/arm/boot/dts/grainmedia/trivision-camera.dts b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+index 18c72ee26..2f2514397 100644
+--- a/arch/arm/boot/dts/grainmedia/trivision-camera.dts
++++ b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+@@ -100,6 +100,18 @@ &adda {
+ 	status = "okay";
+ };
+ 
++&cam0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&bayer0_pins>;
++	status = "okay";
++
++	port {
++		cam0_in: endpoint {
++			remote-endpoint = <&imx222_out>;
++		};
++	};
++};
++
+ &ethernet0 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&rmii_pins>;
+@@ -151,6 +163,12 @@ imx222: camera-sensor@1a {
+ 		assigned-clocks = <&pmu GM8136_CLK_EXTCLK>;
+ 		assigned-clock-rates = <36000000>;
+ 		reset-gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
++
++		port {
++			imx222_out: endpoint {
++				remote-endpoint = <&cam0_in>;
++			};
++		};
+ 	};
+ 
+ 	isl1208: rtc@6f {
+diff --git a/drivers/media/platform/Kconfig b/drivers/media/platform/Kconfig
+index 2c7699b66..66884252b 100644
+--- a/drivers/media/platform/Kconfig
++++ b/drivers/media/platform/Kconfig
+@@ -73,6 +73,7 @@ source "drivers/media/platform/broadcom/Kconfig"
+ source "drivers/media/platform/cadence/Kconfig"
+ source "drivers/media/platform/chips-media/Kconfig"
+ source "drivers/media/platform/dreamchip/Kconfig"
++source "drivers/media/platform/grainmedia/Kconfig"
+ source "drivers/media/platform/imagination/Kconfig"
+ source "drivers/media/platform/intel/Kconfig"
+ source "drivers/media/platform/marvell/Kconfig"
+diff --git a/drivers/media/platform/Makefile b/drivers/media/platform/Makefile
+index d47c47d81..71bfec20a 100644
+--- a/drivers/media/platform/Makefile
++++ b/drivers/media/platform/Makefile
+@@ -16,6 +16,7 @@ obj-y += broadcom/
+ obj-y += cadence/
+ obj-y += chips-media/
+ obj-y += dreamchip/
++obj-y += grainmedia/
+ obj-y += imagination/
+ obj-y += intel/
+ obj-y += marvell/
+diff --git a/drivers/media/platform/grainmedia/Kconfig b/drivers/media/platform/grainmedia/Kconfig
+new file mode 100644
+index 000000000..e3d48d241
+--- /dev/null
++++ b/drivers/media/platform/grainmedia/Kconfig
+@@ -0,0 +1,13 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config VIDEO_GM8136_CAM
++	tristate "Grain Media GM8136 ISP328 + VCAP300 camera capture driver"
++	depends on V4L_PLATFORM_DRIVERS
++	depends on VIDEO_DEV && OF
++	depends on ARCH_GM8136 || COMPILE_TEST
++	select MEDIA_CONTROLLER
++	select VIDEO_V4L2_SUBDEV_API
++	select V4L2_FWNODE
++	select VIDEOBUF2_DMA_CONTIG
++	help
++	  V4L2 video capture driver for the Grain Media GM8136/GM8136S
++	  ISP328 and VCAP300 camera pipeline.
+diff --git a/drivers/media/platform/grainmedia/Makefile b/drivers/media/platform/grainmedia/Makefile
+new file mode 100644
+index 000000000..064d069a8
+--- /dev/null
++++ b/drivers/media/platform/grainmedia/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_VIDEO_GM8136_CAM) += gm8136-cam.o
+diff --git a/drivers/media/platform/grainmedia/gm8136-cam.c b/drivers/media/platform/grainmedia/gm8136-cam.c
+new file mode 100644
+index 000000000..753860d8e
+--- /dev/null
++++ b/drivers/media/platform/grainmedia/gm8136-cam.c
+@@ -0,0 +1,1099 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * V4L2 camera capture driver for Grain Media GM8136 / GM8136S
++ * (ISP328 image signal processor + VCAP300 cascade capture engine).
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_graph.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/reset.h>
++#include <linux/spinlock.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-ioctl.h>
++#include <media/videobuf2-dma-contig.h>
++
++/* PMU system control bits for parallel Bayer input to ISP328 */
++#define PMU_SYS_CTRL			0x7c
++#define PMU_SYS_BAYER_14B_IN		BIT(13)
++#define PMU_SYS_BAYER_SRC_MASK		GENMASK(21, 20)
++#define PMU_SYS_BAYER_SRC_PAR		(3U << 20)
++#define PMU_SYS_SENSOR_PAR		BIT(22)
++#define PMU_SYS_ISP_CAP1_CLK		BIT(23)
++#define PMU_SYS_BAYER_CLK_INV		BIT(24)
++
++/* ISP328 registers */
++#define ISP_FUNC0			0x08
++#define ISP_FUNC1			0x0c
++#define ISP_ACT_SIZE			0x10
++#define ISP_ACT_START			0x14
++#define ISP_FRM_BASE			0x18
++#define ISP_IDMA_BASE			0x48
++#define ISP_ODMA_BASE			0x4c
++#define ISP_INTR0_STS			0x50
++#define ISP_INTR1_STS			0x54
++#define ISP_INTR0_MASK			0x58
++#define ISP_INTR1_MASK			0x5c
++#define ISP_SW_CTRL			0x68
++#define ISP_DMA_CFG0			0x70
++#define ISP_DMA_CFG1			0x74
++#define ISP_OB_CTRL			0x104
++#define ISP_BLC_RG			0x108
++#define ISP_BLC_GB			0x10c
++#define ISP_GG_REG			0x250
++#define ISP_CG_RG			0x254
++#define ISP_CG_B			0x258
++#define ISP_GAMMA_IDX0			0x3e4
++#define ISP_GAMMA_IDX_HI		0x3f4
++#define ISP_CI_EDGE			0x3f8
++#define ISP_CI_FREQ			0x3fc
++#define ISP_CV_BASE			0x44c
++#define ISP_GAMMA_VAL			0x1800
++
++#define ISP_FUNC0_OB			BIT(1)
++#define ISP_FUNC0_GAMMA			BIT(16)
++#define ISP_FUNC0_ISP			BIT(31)
++#define ISP_FUNC1_GG			BIT(20)
++#define ISP_FUNC1_CG			BIT(21)
++#define ISP_FUNC1_CV			BIT(22)
++
++#define ISP_INTR0_VSTART		BIT(16)
++#define ISP_INTR0_VEND			BIT(17)
++#define ISP_INTR1_IBUFOVF		BIT(8)
++#define ISP_INTR1_FRMDONE		BIT(31)
++
++/* VCAP300 registers (Cascade channel fed by ISP328) */
++#define VCAP_CAS_SUBCH(o)		(0x3e00 + (o))
++#define VCAP_CAS_DNSD(o)		(0x3e70 + (o))
++#define VCAP_CAS_TC(o)			(0x3f60 + (o))
++#define VCAP_CAS_DMA(o)			(0x3f98 + (o))
++#define VCAP_CAS_LL(o)			(0x3fc0 + (o))
++#define VCAP_VI(o)			(0x5000 + (o))
++#define VCAP_CAS_VI(o)			(0x5040 + (o))
++#define VCAP_SC(o)			(0x5100 + (o))
++#define VCAP_CAS_SC(o)			(0x5200 + (o))
++#define VCAP_PALETTE(o)			(0x5300 + (o))
++#define VCAP_GLOBAL(o)			(0x5400 + (o))
++#define VCAP_STATUS(o)			(0x5500 + (o))
++#define VCAP_LLI_SRAM(o)		(0x40000 + (o))
++
++#define VCAP_CAS_LLI_CH_ID		32U
++#define VCAP_LLI_DESC_NULL		0U
++#define VCAP_LLI_DESC_STATUS		1U
++#define VCAP_LLI_DESC_UPDATE		2U
++#define VCAP_LLI_DESC_NEXT_LLI		4U
++#define VCAP_LLI_DESC_NEXT_CMD		5U
++
++/* 16 circular slots in 8 KiB LLI SRAM: each slot holds 5-cmd normal + 1-cmd null = 48 bytes */
++#define GM8136_LLI_SLOTS		16
++#define GM8136_LLI_SLOT_STRIDE		48
++#define GM8136_LLI_NULL_OFF		40
++
++#define GM8136_SRC_W			1920
++#define GM8136_SRC_H			1080
++#define GM8136_ACT_X			142
++#define GM8136_ACT_Y			24
++
++struct gm8136_framesize {
++	u32 width;
++	u32 height;
++};
++
++static const struct gm8136_framesize gm8136_sizes[] = {
++	{ 1920, 1080 },
++	{ 1280,  720 },
++	{  960,  540 },
++	{  768,  432 },
++	{  640,  360 },
++};
++
++static const u32 gm8136_formats[] = {
++	V4L2_PIX_FMT_UYVY,
++	V4L2_PIX_FMT_YUYV,
++};
++
++/* Gamma curve from IMX222/IMX323 tuning */
++static const u16 gm8136_gamma_idx[16] = {
++	0x200, 0x104, 0x206, 0x00a, 0x00b, 0x00c, 0x00d, 0x00e,
++	0x10f, 0x111, 0x013, 0x014, 0x015, 0x016, 0x017, 0x318,
++};
++
++static const u8 gm8136_gamma_val[32] = {
++	 22,  36,  47,  57,  74,  89,  95, 101,
++	107, 112, 130, 145, 158, 170, 181, 186,
++	192, 196, 200, 208, 216, 224, 232, 240,
++	241, 241, 242, 243, 244, 245, 245, 246,
++};
++
++/* Standard BT.601 RGB->YUV conversion matrix (fixed-point 1/256) */
++static const s16 gm8136_cv_color[9] = {
++	 76,  150,   30,
++	-44,  -84,  128,
++	128, -108,  -20,
++};
++
++/* B/W (nightvision) matrix: Y only, U=V=0 */
++static const s16 gm8136_cv_bw[9] = {
++	 76,  150,   30,
++	  0,    0,    0,
++	  0,    0,    0,
++};
++
++struct gm8136_buf {
++	struct vb2_v4l2_buffer vb;
++	struct list_head list;
++	u32 lli_slot;
++};
++
++struct gm8136_cam {
++	struct device *dev;
++	void __iomem *isp;
++	void __iomem *vcap;
++	struct regmap *pmu;
++	struct clk_bulk_data *clks;
++	int num_clks;
++	struct reset_control *rst_isp;
++	struct reset_control *rst_vcap;
++
++	struct v4l2_device v4l2_dev;
++	struct v4l2_async_notifier notifier;
++	struct v4l2_subdev *sensor;
++	struct v4l2_ctrl_handler ctrls;
++	struct video_device vdev;
++	struct vb2_queue queue;
++	struct mutex lock;
++
++	struct v4l2_pix_format fmt;
++	bool bw_mode;
++
++	spinlock_t irqlock;
++	struct list_head active_bufs;
++	u32 tail_null_off;
++	u32 next_slot;
++	u32 sequence;
++	u32 isp_vstart_cnt;
++	u32 isp_frmdone_cnt;
++	u32 vcap_irq_cnt;
++	u32 q_cnt;
++	bool streaming;
++};
++
++static inline u32 isp_rd(struct gm8136_cam *cam, u32 off)
++{
++	return readl(cam->isp + off);
++}
++
++static inline void isp_wr(struct gm8136_cam *cam, u32 off, u32 val)
++{
++	writel(val, cam->isp + off);
++}
++
++static inline u32 vcap_rd(struct gm8136_cam *cam, u32 off)
++{
++	return readl(cam->vcap + off);
++}
++
++static inline void vcap_wr(struct gm8136_cam *cam, u32 off, u32 val)
++{
++	writel(val, cam->vcap + off);
++}
++
++static void gm8136_lli_write_cmd(struct gm8136_cam *cam, u32 off, u32 w0, u32 w1)
++{
++	writel(w0, cam->vcap + VCAP_LLI_SRAM(off));
++	writel(w1, cam->vcap + VCAP_LLI_SRAM(off + 4));
++}
++
++static void gm8136_lli_write_null(struct gm8136_cam *cam, u32 off)
++{
++	u32 w1 = (VCAP_LLI_DESC_NULL << 29) |
++		 (VCAP_CAS_LLI_CH_ID << 23) |
++		 BIT(19) |
++		 (VCAP_CAS_SUBCH(0x00) & 0x7ffff);
++
++	gm8136_lli_write_cmd(cam, off, 0, w1);
++}
++
++static void gm8136_lli_write_next_cmd(struct gm8136_cam *cam, u32 off,
++				      u32 target_off)
++{
++	u32 w1 = (VCAP_LLI_DESC_NEXT_CMD << 29) |
++		 (VCAP_CAS_LLI_CH_ID << 23) |
++		 (VCAP_LLI_SRAM(target_off) & 0x7ffff);
++
++	gm8136_lli_write_cmd(cam, off, 0, w1);
++}
++
++static void gm8136_isp_set_cv(struct gm8136_cam *cam, const s16 mx[9])
++{
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		u32 lo = (u16)mx[i * 2] & 0xfff;
++		u32 hi = (u16)mx[i * 2 + 1] & 0xfff;
++
++		isp_wr(cam, ISP_CV_BASE + i * 4, lo | (hi << 16));
++	}
++	isp_wr(cam, ISP_CV_BASE + 16, (u16)mx[8] & 0xfff);
++}
++
++static void gm8136_isp_set_gamma(struct gm8136_cam *cam)
++{
++	u32 hi = 0;
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		u32 v = (gm8136_gamma_idx[i * 4 + 0] & 0xff) |
++			((gm8136_gamma_idx[i * 4 + 1] & 0xff) << 8) |
++			((gm8136_gamma_idx[i * 4 + 2] & 0xff) << 16) |
++			((gm8136_gamma_idx[i * 4 + 3] & 0xff) << 24);
++		isp_wr(cam, ISP_GAMMA_IDX0 + i * 4, v);
++	}
++	for (i = 0; i < 16; i++)
++		hi |= ((gm8136_gamma_idx[i] >> 8) & 0x3) << (i * 2);
++	isp_wr(cam, ISP_GAMMA_IDX_HI, hi);
++
++	for (i = 0; i < 16; i++) {
++		u32 v = gm8136_gamma_val[i * 2] |
++			((u32)gm8136_gamma_val[i * 2 + 1] << 16);
++		isp_wr(cam, ISP_GAMMA_VAL + i * 4, v);
++	}
++}
++
++static void gm8136_isp_setup(struct gm8136_cam *cam)
++{
++	u32 out_fmt = (cam->fmt.pixelformat == V4L2_PIX_FMT_YUYV) ? 0 : 1;
++	u32 blc = ((u16)(-240)) | (((u32)(u16)(-240)) << 16);
++
++	/* Route parallel Bayer sensor into ISP328 */
++	regmap_update_bits(cam->pmu, PMU_SYS_CTRL,
++			   PMU_SYS_BAYER_SRC_MASK | PMU_SYS_SENSOR_PAR |
++			   PMU_SYS_BAYER_14B_IN | PMU_SYS_ISP_CAP1_CLK |
++			   PMU_SYS_BAYER_CLK_INV,
++			   PMU_SYS_BAYER_SRC_PAR | PMU_SYS_SENSOR_PAR |
++			   PMU_SYS_BAYER_14B_IN);
++
++	/* Software reset ISP */
++	isp_wr(cam, ISP_SW_CTRL, 0x10);
++	udelay(20);
++
++	/* Disable functions, mask & clear interrupts */
++	isp_wr(cam, ISP_FUNC0, 0);
++	isp_wr(cam, ISP_FUNC1, 0);
++	isp_wr(cam, ISP_INTR0_MASK, 0xffffffff);
++	isp_wr(cam, ISP_INTR1_MASK, 0xffffffff);
++	isp_wr(cam, ISP_INTR0_STS, 0xffffffff);
++	isp_wr(cam, ISP_INTR1_STS, 0xffffffff);
++	isp_wr(cam, ISP_DMA_CFG0, 0xffffffff);
++	isp_wr(cam, ISP_DMA_CFG1, 0xffffffff);
++	isp_wr(cam, ISP_FRM_BASE, 0);
++	isp_wr(cam, ISP_IDMA_BASE, isp_rd(cam, ISP_IDMA_BASE) | BIT(2));
++	isp_wr(cam, ISP_ODMA_BASE, isp_rd(cam, ISP_ODMA_BASE) & ~BIT(2));
++
++	/* Active window (1920x1080 @ x=142, y=24) */
++	isp_wr(cam, ISP_ACT_START,
++	       (GM8136_ACT_X & 0x1fff) | ((GM8136_ACT_Y & 0x1fff) << 16));
++	isp_wr(cam, ISP_ACT_SIZE,
++	       ((GM8136_SRC_W - 1) & 0x1fff) |
++	       (((GM8136_SRC_H - 1) & 0x1fff) << 16));
++
++	/* Black level, gains, gamma, color interpolation, RGB->YUV matrix */
++	isp_wr(cam, ISP_OB_CTRL, 0x03ff000f);
++	isp_wr(cam, ISP_BLC_RG, blc);
++	isp_wr(cam, ISP_BLC_GB, blc);
++	isp_wr(cam, ISP_GG_REG, 128);
++	isp_wr(cam, ISP_CG_RG, (128U << 12) | 119U);
++	isp_wr(cam, ISP_CG_B, 262U);
++	gm8136_isp_set_gamma(cam);
++	isp_wr(cam, ISP_CI_EDGE, 20);
++	isp_wr(cam, ISP_CI_FREQ, 320U | (16U << 16));
++	gm8136_isp_set_cv(cam, cam->bw_mode ? gm8136_cv_bw : gm8136_cv_color);
++
++	/* Polarity=active high, Bayer=RGGB (0), Out=UYVY/YUYV, enable GG/CG/CV */
++	isp_wr(cam, ISP_FUNC1,
++	       (out_fmt << 12) | ISP_FUNC1_GG | ISP_FUNC1_CG | ISP_FUNC1_CV);
++
++	/* Unmask VSTART + FRMDONE for diagnostics */
++	isp_wr(cam, ISP_INTR0_MASK, ~(ISP_INTR0_VSTART | ISP_INTR0_VEND));
++	isp_wr(cam, ISP_INTR1_MASK, ~ISP_INTR1_FRMDONE);
++
++	/* Enable OB + Gamma + ISP core */
++	isp_wr(cam, ISP_FUNC0, ISP_FUNC0_OB | ISP_FUNC0_GAMMA | ISP_FUNC0_ISP);
++}
++
++static void gm8136_vcap_reset(struct gm8136_cam *cam)
++{
++	int cnt = 20;
++
++	vcap_wr(cam, VCAP_GLOBAL(0x00), vcap_rd(cam, VCAP_GLOBAL(0x00)) | BIT(31));
++	while (((vcap_rd(cam, VCAP_STATUS(0xa8)) & (BIT(10) | BIT(2))) !=
++		(BIT(10) | BIT(2))) && cnt--)
++		udelay(5);
++
++	vcap_wr(cam, VCAP_GLOBAL(0x68), vcap_rd(cam, VCAP_GLOBAL(0x68)) & ~BIT(31));
++	vcap_wr(cam, VCAP_GLOBAL(0x04),
++		vcap_rd(cam, VCAP_GLOBAL(0x04)) & ~(BIT(28) | BIT(31)));
++	vcap_wr(cam, VCAP_GLOBAL(0x04), vcap_rd(cam, VCAP_GLOBAL(0x04)) | BIT(0));
++	udelay(10);
++	vcap_wr(cam, VCAP_GLOBAL(0x04), vcap_rd(cam, VCAP_GLOBAL(0x04)) & ~BIT(0));
++	vcap_wr(cam, VCAP_GLOBAL(0x00), vcap_rd(cam, VCAP_GLOBAL(0x00)) | BIT(0));
++	vcap_wr(cam, VCAP_STATUS(0xa8), BIT(10) | BIT(2));
++}
++
++static void gm8136_vcap_setup(struct gm8136_cam *cam)
++{
++	u32 out_w = cam->fmt.width;
++	u32 out_h = cam->fmt.height;
++	u32 hstep = (GM8136_SRC_W * 256) / out_w;
++	u32 vstep = (GM8136_SRC_H * 256) / out_h;
++	u32 botvoft = (GM8136_SRC_H > out_h) ? ((vstep - 256) >> 1) : 0;
++	u32 i;
++
++	gm8136_vcap_reset(cam);
++
++	/* Defaults */
++	for (i = 0; i < 0x80; i += 4)
++		vcap_wr(cam, VCAP_GLOBAL(i), (i == 0x3c) ? 0x08100000 : 0);
++	for (i = 0; i < 0x70; i += 4) {
++		if (i < 0x40)
++			vcap_wr(cam, VCAP_VI(i), (i % 8 == 0) ? 0x08002000 : 0);
++		else if (i < 0x48)
++			vcap_wr(cam, VCAP_VI(i), (i % 8 == 0) ? 0x08000000 : 0);
++		else if (i < 0x50)
++			vcap_wr(cam, VCAP_VI(i), (i % 8 == 0) ? 0x10000000 : 0);
++		else
++			vcap_wr(cam, VCAP_VI(i), 0);
++	}
++	for (i = 0; i < 0x108; i += 4)
++		vcap_wr(cam, VCAP_SC(i), 0);
++	for (i = 0; i < 0x100; i += 4)
++		vcap_wr(cam, VCAP_STATUS(i), 0xffffffff);
++	for (i = 0; i < 0x1d8; i += 4)
++		vcap_wr(cam, VCAP_CAS_SUBCH(i), 0);
++	for (i = 0; i < 0x2000; i += 4)
++		vcap_wr(cam, VCAP_LLI_SRAM(i), 0);
++
++	/* Global: info-keep, LLI mode (BIT26), normal ch_mode, cascade SD base=960 */
++	vcap_wr(cam, VCAP_GLOBAL(0x00), BIT(24));
++	vcap_wr(cam, VCAP_GLOBAL(0x04), BIT(26));
++	vcap_wr(cam, VCAP_GLOBAL(0x58), 960);
++
++	/* Cascade VI: ISP progressive + cas_sdi8bit, pclk_div=8 */
++	vcap_wr(cam, VCAP_CAS_VI(0x00), (8U << 24) | BIT(4) | BIT(1) | BIT(0));
++	vcap_wr(cam, VCAP_CAS_VI(0x04), (GM8136_SRC_H << 16) | GM8136_SRC_W);
++
++	/* Cascade source crop: full 1920x1080 */
++	vcap_wr(cam, VCAP_CAS_SC(0x00), ((GM8136_SRC_W - 1) << 16) | 0);
++	vcap_wr(cam, VCAP_CAS_SC(0x04), ((GM8136_SRC_H - 1) << 16) | 0);
++
++	/* Cascade path 0 scaler & target crop */
++	vcap_wr(cam, VCAP_CAS_SUBCH(0x10), out_w | (out_h << 16));
++	vcap_wr(cam, VCAP_CAS_DNSD(0x08), hstep | (vstep << 16));
++	vcap_wr(cam, VCAP_CAS_DNSD(0x0c), (botvoft & 0x1fff) << 13);
++	vcap_wr(cam, VCAP_CAS_DNSD(0x10), 0x30000000);
++	vcap_wr(cam, VCAP_CAS_DNSD(0x14), 2);
++	vcap_wr(cam, VCAP_CAS_SUBCH(0x20), out_w);
++	vcap_wr(cam, VCAP_CAS_TC(0x00), ((out_w - 1) << 16) | 0);
++	vcap_wr(cam, VCAP_CAS_TC(0x04), ((out_h - 1) << 16) | 0);
++
++	/* Initial NULL table in slot 0's null position; paths 1..3 stopped */
++	cam->next_slot = 1;
++	cam->tail_null_off = GM8136_LLI_NULL_OFF;
++	gm8136_lli_write_null(cam, cam->tail_null_off);
++
++	vcap_wr(cam, VCAP_CAS_LL(0x00), 0);
++	vcap_wr(cam, VCAP_CAS_LL(0x04), 0);
++	vcap_wr(cam, VCAP_CAS_LL(0x08),
++		(cam->tail_null_off & 0xfffe) | BIT(16));
++	vcap_wr(cam, VCAP_CAS_LL(0x0c), BIT(0) | BIT(16));
++
++	/* Unmask Cascade LL Done IRQ */
++	vcap_wr(cam, VCAP_STATUS(0x34), ~BIT(0));
++}
++
++static void gm8136_vcap_queue_buf_locked(struct gm8136_cam *cam,
++					 struct gm8136_buf *buf)
++{
++	dma_addr_t paddr = vb2_dma_contig_plane_dma_addr(&buf->vb.vb2_buf, 0);
++	u32 slot = cam->next_slot;
++	u32 base = slot * GM8136_LLI_SLOT_STRIDE;
++	u32 null_off = base + GM8136_LLI_NULL_OFF;
++	u8 sd_bypass = (cam->fmt.width == GM8136_SRC_W &&
++			cam->fmt.height == GM8136_SRC_H) ? 1 : 0;
++	u32 subch0 = sd_bypass | (1U << 1); /* sd_enable=1, tc_enable=0 */
++
++	cam->next_slot = (slot + 1) % GM8136_LLI_SLOTS;
++	buf->lli_slot = slot;
++
++	/* Prepare new trailing NULL table */
++	gm8136_lli_write_null(cam, null_off);
++
++	/* [0] STATUS */
++	gm8136_lli_write_cmd(cam, base + 0, 0,
++			     (VCAP_LLI_DESC_STATUS << 29) |
++			     (VCAP_CAS_LLI_CH_ID << 23));
++	/* [1] DMA addr */
++	gm8136_lli_write_cmd(cam, base + 8, paddr & ~7U,
++			     (VCAP_LLI_DESC_UPDATE << 29) |
++			     (VCAP_CAS_LLI_CH_ID << 23) | (0xfU << 19) |
++			     (VCAP_CAS_DMA(0x00) & 0x7ffff));
++	/* [2] DMA offset */
++	gm8136_lli_write_cmd(cam, base + 16, 0,
++			     (VCAP_LLI_DESC_UPDATE << 29) |
++			     (VCAP_CAS_LLI_CH_ID << 23) | (0xfU << 19) |
++			     (VCAP_CAS_DMA(0x04) & 0x7ffff));
++	/* [3] SUBCH0 */
++	gm8136_lli_write_cmd(cam, base + 24, subch0,
++			     (VCAP_LLI_DESC_UPDATE << 29) |
++			     (VCAP_CAS_LLI_CH_ID << 23) | (0x1U << 19) |
++			     (VCAP_CAS_SUBCH(0x00) & 0x7ffff));
++	/* [4] NEXT_LLI -> new trailing NULL table */
++	gm8136_lli_write_cmd(cam, base + 32, 0,
++			     (VCAP_LLI_DESC_NEXT_LLI << 29) |
++			     (VCAP_CAS_LLI_CH_ID << 23) |
++			     (VCAP_LLI_SRAM(null_off) & 0x7ffff));
++
++	wmb();
++
++	/* Patch previous trailing NULL -> NEXT_CMD pointing to this normal table */
++	gm8136_lli_write_next_cmd(cam, cam->tail_null_off, base);
++	cam->tail_null_off = null_off;
++	cam->q_cnt++;
++
++	list_add_tail(&buf->list, &cam->active_bufs);
++
++	/*
++	 * Executing NULL_CMD clears the Cascade channel enable bit in hardware;
++	 * re-assert it when new buffers arrive after an underrun.
++	 */
++	if (cam->streaming && !(vcap_rd(cam, VCAP_GLOBAL(0x0c)) & BIT(0)))
++		vcap_wr(cam, VCAP_GLOBAL(0x0c),
++			vcap_rd(cam, VCAP_GLOBAL(0x0c)) | BIT(0));
++}
++
++static irqreturn_t gm8136_isp_irq(int irq, void *dev_id)
++{
++	struct gm8136_cam *cam = dev_id;
++	u32 sts0 = isp_rd(cam, ISP_INTR0_STS);
++	u32 sts1 = isp_rd(cam, ISP_INTR1_STS);
++
++	if (!sts0 && !sts1)
++		return IRQ_NONE;
++
++	if (sts0)
++		isp_wr(cam, ISP_INTR0_STS, sts0);
++	if (sts1)
++		isp_wr(cam, ISP_INTR1_STS, sts1);
++
++	if (sts0 & ISP_INTR0_VSTART)
++		cam->isp_vstart_cnt++;
++	if (sts1 & ISP_INTR1_FRMDONE)
++		cam->isp_frmdone_cnt++;
++
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t gm8136_vcap_irq(int irq, void *dev_id)
++{
++	struct gm8136_cam *cam = dev_id;
++	u32 s68, sa8, sac, sb0, sb4, sdc;
++	struct gm8136_buf *buf, *tmp;
++	unsigned long flags;
++
++	s68 = vcap_rd(cam, VCAP_STATUS(0x68));
++	sa8 = vcap_rd(cam, VCAP_STATUS(0xa8));
++	sac = vcap_rd(cam, VCAP_STATUS(0xac));
++	sb0 = vcap_rd(cam, VCAP_STATUS(0xb0));
++	sb4 = vcap_rd(cam, VCAP_STATUS(0xb4));
++	sdc = vcap_rd(cam, VCAP_STATUS(0xdc));
++
++	vcap_wr(cam, VCAP_STATUS(0x68), s68);
++	vcap_wr(cam, VCAP_STATUS(0xa8), sa8);
++	vcap_wr(cam, VCAP_STATUS(0xac), sac);
++	vcap_wr(cam, VCAP_STATUS(0xb0), sb0);
++	vcap_wr(cam, VCAP_STATUS(0xb4), sb4);
++	vcap_wr(cam, VCAP_STATUS(0xdc), sdc);
++
++	if (!(sb4 & BIT(0)))
++		return IRQ_HANDLED;
++
++	cam->vcap_irq_cnt++;
++
++	spin_lock_irqsave(&cam->irqlock, flags);
++	list_for_each_entry_safe(buf, tmp, &cam->active_bufs, list) {
++		u32 base = buf->lli_slot * GM8136_LLI_SLOT_STRIDE;
++		u32 st0 = readl(cam->vcap + VCAP_LLI_SRAM(base));
++		u32 st1 = readl(cam->vcap + VCAP_LLI_SRAM(base + 4));
++
++		if (!(st0 & BIT(0)))
++			break;
++
++		list_del(&buf->list);
++		buf->vb.vb2_buf.timestamp = ktime_get_ns();
++		buf->vb.sequence = cam->sequence++;
++		buf->vb.field = V4L2_FIELD_NONE;
++		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, cam->fmt.sizeimage);
++		vb2_buffer_done(&buf->vb.vb2_buf,
++				(st1 & BIT(1)) ? VB2_BUF_STATE_DONE :
++						 VB2_BUF_STATE_ERROR);
++	}
++	spin_unlock_irqrestore(&cam->irqlock, flags);
++
++	return IRQ_HANDLED;
++}
++
++/* --- vb2_ops --- */
++
++static int gm8136_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
++			      unsigned int *nplanes, unsigned int sizes[],
++			      struct device *alloc_devs[])
++{
++	struct gm8136_cam *cam = vb2_get_drv_priv(vq);
++
++	if (*nbuffers < 2)
++		*nbuffers = 2;
++	if (*nbuffers > GM8136_LLI_SLOTS - 2)
++		*nbuffers = GM8136_LLI_SLOTS - 2;
++
++	if (*nplanes)
++		return sizes[0] < cam->fmt.sizeimage ? -EINVAL : 0;
++
++	*nplanes = 1;
++	sizes[0] = cam->fmt.sizeimage;
++	return 0;
++}
++
++static int gm8136_buf_prepare(struct vb2_buffer *vb)
++{
++	struct gm8136_cam *cam = vb2_get_drv_priv(vb->vb2_queue);
++
++	if (vb2_plane_size(vb, 0) < cam->fmt.sizeimage)
++		return -EINVAL;
++	vb2_set_plane_payload(vb, 0, cam->fmt.sizeimage);
++	return 0;
++}
++
++static void gm8136_buf_queue(struct vb2_buffer *vb)
++{
++	struct gm8136_cam *cam = vb2_get_drv_priv(vb->vb2_queue);
++	struct gm8136_buf *buf = container_of(to_vb2_v4l2_buffer(vb),
++					      struct gm8136_buf, vb);
++	unsigned long flags;
++
++	spin_lock_irqsave(&cam->irqlock, flags);
++	if (cam->streaming)
++		gm8136_vcap_queue_buf_locked(cam, buf);
++	else
++		list_add_tail(&buf->list, &cam->active_bufs);
++	spin_unlock_irqrestore(&cam->irqlock, flags);
++}
++
++static void gm8136_return_all_bufs(struct gm8136_cam *cam,
++				   enum vb2_buffer_state state)
++{
++	struct gm8136_buf *buf, *tmp;
++	unsigned long flags;
++
++	spin_lock_irqsave(&cam->irqlock, flags);
++	list_for_each_entry_safe(buf, tmp, &cam->active_bufs, list) {
++		list_del(&buf->list);
++		vb2_buffer_done(&buf->vb.vb2_buf, state);
++	}
++	spin_unlock_irqrestore(&cam->irqlock, flags);
++}
++
++static int gm8136_start_streaming(struct vb2_queue *vq, unsigned int count)
++{
++	struct gm8136_cam *cam = vb2_get_drv_priv(vq);
++	struct gm8136_buf *buf, *tmp;
++	LIST_HEAD(pending);
++	unsigned long flags;
++	int ret;
++
++	if (!cam->sensor) {
++		gm8136_return_all_bufs(cam, VB2_BUF_STATE_QUEUED);
++		return -ENODEV;
++	}
++
++	ret = clk_bulk_prepare_enable(cam->num_clks, cam->clks);
++	if (ret) {
++		gm8136_return_all_bufs(cam, VB2_BUF_STATE_QUEUED);
++		return ret;
++	}
++
++	reset_control_assert(cam->rst_isp);
++	reset_control_assert(cam->rst_vcap);
++	udelay(20);
++	reset_control_deassert(cam->rst_isp);
++	reset_control_deassert(cam->rst_vcap);
++	udelay(20);
++
++	cam->sequence = 0;
++	cam->isp_vstart_cnt = 0;
++	cam->isp_frmdone_cnt = 0;
++	cam->vcap_irq_cnt = 0;
++	cam->q_cnt = 0;
++
++	gm8136_isp_setup(cam);
++	gm8136_vcap_setup(cam);
++
++	/* Start sensor streaming */
++	ret = v4l2_subdev_call(cam->sensor, video, s_stream, 1);
++	if (ret) {
++		clk_bulk_disable_unprepare(cam->num_clks, cam->clks);
++		gm8136_return_all_bufs(cam, VB2_BUF_STATE_QUEUED);
++		return ret;
++	}
++
++	/* Enqueue pre-queued vb2 buffers into LLI SRAM */
++	spin_lock_irqsave(&cam->irqlock, flags);
++	list_splice_init(&cam->active_bufs, &pending);
++	cam->streaming = true;
++	list_for_each_entry_safe(buf, tmp, &pending, list) {
++		list_del(&buf->list);
++		gm8136_vcap_queue_buf_locked(cam, buf);
++	}
++	spin_unlock_irqrestore(&cam->irqlock, flags);
++
++	/* Enable VCAP capture, fire LLI engine, enable Cascade channel */
++	vcap_wr(cam, VCAP_GLOBAL(0x04),
++		vcap_rd(cam, VCAP_GLOBAL(0x04)) | BIT(31));
++	vcap_wr(cam, VCAP_GLOBAL(0x04),
++		vcap_rd(cam, VCAP_GLOBAL(0x04)) | BIT(28));
++	vcap_wr(cam, VCAP_GLOBAL(0x0c),
++		vcap_rd(cam, VCAP_GLOBAL(0x0c)) | BIT(0));
++
++	return 0;
++}
++
++static void gm8136_stop_streaming(struct vb2_queue *vq)
++{
++	struct gm8136_cam *cam = vb2_get_drv_priv(vq);
++	unsigned long flags;
++
++	spin_lock_irqsave(&cam->irqlock, flags);
++	cam->streaming = false;
++	spin_unlock_irqrestore(&cam->irqlock, flags);
++
++	dev_dbg(cam->dev, "stop: frames=%u q=%u vcap_irq=%u isp_vs=%u g04=%08x g0c=%08x ll_cur=%08x ll_nxt=%08x\n",
++		cam->sequence, cam->q_cnt, cam->vcap_irq_cnt, cam->isp_vstart_cnt,
++		vcap_rd(cam, VCAP_GLOBAL(0x04)),
++		vcap_rd(cam, VCAP_GLOBAL(0x0c)),
++		vcap_rd(cam, VCAP_CAS_LL(0x00)),
++		vcap_rd(cam, VCAP_CAS_LL(0x08)));
++
++	/* Stop Cascade channel & VCAP */
++	vcap_wr(cam, VCAP_CAS_LL(0x08),
++		vcap_rd(cam, VCAP_CAS_LL(0x08)) | BIT(0));
++	vcap_wr(cam, VCAP_GLOBAL(0x0c), 0);
++	vcap_wr(cam, VCAP_STATUS(0x34), 0xffffffff);
++	gm8136_vcap_reset(cam);
++
++	/* Stop ISP & sensor */
++	isp_wr(cam, ISP_FUNC0, 0);
++	isp_wr(cam, ISP_INTR0_MASK, 0xffffffff);
++	isp_wr(cam, ISP_INTR1_MASK, 0xffffffff);
++	if (cam->sensor)
++		v4l2_subdev_call(cam->sensor, video, s_stream, 0);
++
++	clk_bulk_disable_unprepare(cam->num_clks, cam->clks);
++	gm8136_return_all_bufs(cam, VB2_BUF_STATE_ERROR);
++}
++
++static const struct vb2_ops gm8136_vb2_ops = {
++	.queue_setup = gm8136_queue_setup,
++	.buf_prepare = gm8136_buf_prepare,
++	.buf_queue = gm8136_buf_queue,
++	.start_streaming = gm8136_start_streaming,
++	.stop_streaming = gm8136_stop_streaming,
++};
++
++/* --- V4L2 ioctl ops --- */
++
++static int gm8136_querycap(struct file *file, void *fh,
++			   struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, "gm8136-cam", sizeof(cap->driver));
++	strscpy(cap->card, "GM8136 Camera", sizeof(cap->card));
++	strscpy(cap->bus_info, "platform:gm8136-cam", sizeof(cap->bus_info));
++	return 0;
++}
++
++static int gm8136_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
++{
++	if (f->index >= ARRAY_SIZE(gm8136_formats))
++		return -EINVAL;
++	f->pixelformat = gm8136_formats[f->index];
++	return 0;
++}
++
++static int gm8136_enum_framesizes(struct file *file, void *fh,
++				  struct v4l2_frmsizeenum *fsize)
++{
++	if (fsize->index >= ARRAY_SIZE(gm8136_sizes))
++		return -EINVAL;
++	if (fsize->pixel_format != V4L2_PIX_FMT_UYVY &&
++	    fsize->pixel_format != V4L2_PIX_FMT_YUYV)
++		return -EINVAL;
++	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
++	fsize->discrete.width = gm8136_sizes[fsize->index].width;
++	fsize->discrete.height = gm8136_sizes[fsize->index].height;
++	return 0;
++}
++
++static void gm8136_fill_fmt(struct v4l2_pix_format *pix, u32 w, u32 h, u32 pfmt)
++{
++	int i;
++	u32 best_w = gm8136_sizes[0].width;
++	u32 best_h = gm8136_sizes[0].height;
++	u32 best_diff = U32_MAX;
++
++	for (i = 0; i < ARRAY_SIZE(gm8136_sizes); i++) {
++		u32 d = abs((int)gm8136_sizes[i].width - (int)w) +
++			abs((int)gm8136_sizes[i].height - (int)h);
++		if (d < best_diff) {
++			best_diff = d;
++			best_w = gm8136_sizes[i].width;
++			best_h = gm8136_sizes[i].height;
++		}
++	}
++
++	if (pfmt != V4L2_PIX_FMT_YUYV)
++		pfmt = V4L2_PIX_FMT_UYVY;
++
++	pix->width = best_w;
++	pix->height = best_h;
++	pix->pixelformat = pfmt;
++	pix->field = V4L2_FIELD_NONE;
++	pix->bytesperline = best_w * 2;
++	pix->sizeimage = best_w * best_h * 2;
++	pix->colorspace = V4L2_COLORSPACE_REC709;
++}
++
++static int gm8136_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	struct gm8136_cam *cam = video_drvdata(file);
++
++	f->fmt.pix = cam->fmt;
++	return 0;
++}
++
++static int gm8136_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	gm8136_fill_fmt(&f->fmt.pix, f->fmt.pix.width, f->fmt.pix.height,
++			f->fmt.pix.pixelformat);
++	return 0;
++}
++
++static int gm8136_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	struct gm8136_cam *cam = video_drvdata(file);
++
++	if (vb2_is_busy(&cam->queue))
++		return -EBUSY;
++
++	gm8136_fill_fmt(&f->fmt.pix, f->fmt.pix.width, f->fmt.pix.height,
++			f->fmt.pix.pixelformat);
++	cam->fmt = f->fmt.pix;
++	return 0;
++}
++
++static int gm8136_enum_input(struct file *file, void *fh, struct v4l2_input *i)
++{
++	if (i->index > 0)
++		return -EINVAL;
++	i->type = V4L2_INPUT_TYPE_CAMERA;
++	strscpy(i->name, "ISP328", sizeof(i->name));
++	return 0;
++}
++
++static int gm8136_g_input(struct file *file, void *fh, unsigned int *i)
++{
++	*i = 0;
++	return 0;
++}
++
++static int gm8136_s_input(struct file *file, void *fh, unsigned int i)
++{
++	return i ? -EINVAL : 0;
++}
++
++static const struct v4l2_ioctl_ops gm8136_ioctl_ops = {
++	.vidioc_querycap = gm8136_querycap,
++	.vidioc_enum_fmt_vid_cap = gm8136_enum_fmt,
++	.vidioc_enum_framesizes = gm8136_enum_framesizes,
++	.vidioc_g_fmt_vid_cap = gm8136_g_fmt,
++	.vidioc_try_fmt_vid_cap = gm8136_try_fmt,
++	.vidioc_s_fmt_vid_cap = gm8136_s_fmt,
++	.vidioc_enum_input = gm8136_enum_input,
++	.vidioc_g_input = gm8136_g_input,
++	.vidioc_s_input = gm8136_s_input,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_create_bufs = vb2_ioctl_create_bufs,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_expbuf = vb2_ioctl_expbuf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++};
++
++static const struct v4l2_file_operations gm8136_fops = {
++	.owner = THIS_MODULE,
++	.open = v4l2_fh_open,
++	.release = vb2_fop_release,
++	.read = vb2_fop_read,
++	.poll = vb2_fop_poll,
++	.mmap = vb2_fop_mmap,
++	.unlocked_ioctl = video_ioctl2,
++};
++
++/* --- ISP controls (B/W night-vision mode) --- */
++
++static int gm8136_cam_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct gm8136_cam *cam = container_of(ctrl->handler,
++					      struct gm8136_cam, ctrls);
++
++	switch (ctrl->id) {
++	case V4L2_CID_COLORFX:
++		cam->bw_mode = (ctrl->val == V4L2_COLORFX_BW);
++		if (cam->streaming)
++			gm8136_isp_set_cv(cam, cam->bw_mode ? gm8136_cv_bw :
++							      gm8136_cv_color);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct v4l2_ctrl_ops gm8136_cam_ctrl_ops = {
++	.s_ctrl = gm8136_cam_s_ctrl,
++};
++
++/* --- v4l2_async_notifier --- */
++
++static int gm8136_notify_bound(struct v4l2_async_notifier *notifier,
++			       struct v4l2_subdev *subdev,
++			       struct v4l2_async_connection *asd)
++{
++	struct gm8136_cam *cam = container_of(notifier, struct gm8136_cam,
++					      notifier);
++	int ret;
++
++	cam->sensor = subdev;
++	ret = v4l2_ctrl_add_handler(&cam->ctrls, subdev->ctrl_handler,
++				    NULL, true);
++	if (ret)
++		return ret;
++	cam->v4l2_dev.ctrl_handler = &cam->ctrls;
++	cam->vdev.ctrl_handler = &cam->ctrls;
++	dev_info(cam->dev, "bound sensor subdev %s\n", subdev->name);
++	return 0;
++}
++
++static int gm8136_notify_complete(struct v4l2_async_notifier *notifier)
++{
++	struct gm8136_cam *cam = container_of(notifier, struct gm8136_cam,
++					      notifier);
++	int ret;
++
++	ret = video_register_device(&cam->vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		return ret;
++
++	dev_info(cam->dev, "registered %s (default %ux%u)\n",
++		 video_device_node_name(&cam->vdev),
++		 cam->fmt.width, cam->fmt.height);
++	return 0;
++}
++
++static const struct v4l2_async_notifier_operations gm8136_notify_ops = {
++	.bound = gm8136_notify_bound,
++	.complete = gm8136_notify_complete,
++};
++
++static const char * const gm8136_clk_names[] = {
++	"isp_axi", "isp_ahb", "isp_pix", "isp_core", "vcap_axi",
++};
++
++static int gm8136_cam_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct gm8136_cam *cam;
++	struct fwnode_handle *ep;
++	struct v4l2_async_connection *asd;
++	int irq_isp, irq_vcap, i, ret;
++
++	cam = devm_kzalloc(dev, sizeof(*cam), GFP_KERNEL);
++	if (!cam)
++		return -ENOMEM;
++
++	cam->dev = dev;
++	mutex_init(&cam->lock);
++	spin_lock_init(&cam->irqlock);
++	INIT_LIST_HEAD(&cam->active_bufs);
++	gm8136_fill_fmt(&cam->fmt, 768, 432, V4L2_PIX_FMT_UYVY);
++
++	cam->isp = devm_platform_ioremap_resource_byname(pdev, "isp");
++	if (IS_ERR(cam->isp))
++		return PTR_ERR(cam->isp);
++
++	cam->vcap = devm_platform_ioremap_resource_byname(pdev, "vcap");
++	if (IS_ERR(cam->vcap))
++		return PTR_ERR(cam->vcap);
++
++	cam->pmu = syscon_regmap_lookup_by_phandle(dev->of_node,
++						   "grainmedia,pmu");
++	if (IS_ERR(cam->pmu))
++		return dev_err_probe(dev, PTR_ERR(cam->pmu),
++				     "failed to get PMU regmap\n");
++
++	cam->num_clks = ARRAY_SIZE(gm8136_clk_names);
++	cam->clks = devm_kcalloc(dev, cam->num_clks, sizeof(*cam->clks),
++				 GFP_KERNEL);
++	if (!cam->clks)
++		return -ENOMEM;
++	for (i = 0; i < cam->num_clks; i++)
++		cam->clks[i].id = gm8136_clk_names[i];
++	ret = devm_clk_bulk_get(dev, cam->num_clks, cam->clks);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get clocks\n");
++
++	cam->rst_isp = devm_reset_control_get_exclusive(dev, "isp");
++	if (IS_ERR(cam->rst_isp))
++		return dev_err_probe(dev, PTR_ERR(cam->rst_isp),
++				     "failed to get isp reset\n");
++
++	cam->rst_vcap = devm_reset_control_get_exclusive(dev, "vcap");
++	if (IS_ERR(cam->rst_vcap))
++		return dev_err_probe(dev, PTR_ERR(cam->rst_vcap),
++				     "failed to get vcap reset\n");
++
++	irq_isp = platform_get_irq_byname(pdev, "isp");
++	if (irq_isp < 0)
++		return irq_isp;
++	ret = devm_request_irq(dev, irq_isp, gm8136_isp_irq, 0,
++			       "gm8136-isp", cam);
++	if (ret)
++		return ret;
++
++	irq_vcap = platform_get_irq_byname(pdev, "vcap");
++	if (irq_vcap < 0)
++		return irq_vcap;
++	ret = devm_request_irq(dev, irq_vcap, gm8136_vcap_irq, 0,
++			       "gm8136-vcap", cam);
++	if (ret)
++		return ret;
++
++	ret = v4l2_device_register(dev, &cam->v4l2_dev);
++	if (ret)
++		return ret;
++
++	v4l2_ctrl_handler_init(&cam->ctrls, 1);
++	v4l2_ctrl_new_std_menu(&cam->ctrls, &gm8136_cam_ctrl_ops,
++			       V4L2_CID_COLORFX, V4L2_COLORFX_BW,
++			       ~(BIT(V4L2_COLORFX_NONE) | BIT(V4L2_COLORFX_BW)),
++			       V4L2_COLORFX_NONE);
++	if (cam->ctrls.error) {
++		ret = cam->ctrls.error;
++		goto err_ctrl;
++	}
++
++	cam->queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	cam->queue.io_modes = VB2_MMAP | VB2_READ | VB2_DMABUF;
++	cam->queue.drv_priv = cam;
++	cam->queue.buf_struct_size = sizeof(struct gm8136_buf);
++	cam->queue.ops = &gm8136_vb2_ops;
++	cam->queue.mem_ops = &vb2_dma_contig_memops;
++	cam->queue.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	cam->queue.min_queued_buffers = 2;
++	cam->queue.lock = &cam->lock;
++	cam->queue.dev = dev;
++
++	ret = vb2_queue_init(&cam->queue);
++	if (ret)
++		goto err_v4l2;
++
++	strscpy(cam->vdev.name, "gm8136-cam", sizeof(cam->vdev.name));
++	cam->vdev.v4l2_dev = &cam->v4l2_dev;
++	cam->vdev.fops = &gm8136_fops;
++	cam->vdev.ioctl_ops = &gm8136_ioctl_ops;
++	cam->vdev.release = video_device_release_empty;
++	cam->vdev.queue = &cam->queue;
++	cam->vdev.lock = &cam->lock;
++	cam->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
++				V4L2_CAP_READWRITE;
++	video_set_drvdata(&cam->vdev, cam);
++
++	ep = fwnode_graph_get_next_endpoint(dev_fwnode(dev), NULL);
++	if (!ep) {
++		ret = -ENODEV;
++		goto err_v4l2;
++	}
++
++	v4l2_async_nf_init(&cam->notifier, &cam->v4l2_dev);
++	asd = v4l2_async_nf_add_fwnode_remote(&cam->notifier, ep,
++					      struct v4l2_async_connection);
++	fwnode_handle_put(ep);
++	if (IS_ERR(asd)) {
++		ret = PTR_ERR(asd);
++		goto err_nf;
++	}
++
++	cam->notifier.ops = &gm8136_notify_ops;
++	ret = v4l2_async_nf_register(&cam->notifier);
++	if (ret)
++		goto err_nf;
++
++	platform_set_drvdata(pdev, cam);
++	return 0;
++
++err_nf:
++	v4l2_async_nf_cleanup(&cam->notifier);
++err_ctrl:
++	v4l2_ctrl_handler_free(&cam->ctrls);
++err_v4l2:
++	v4l2_device_unregister(&cam->v4l2_dev);
++	return ret;
++}
++
++static void gm8136_cam_remove(struct platform_device *pdev)
++{
++	struct gm8136_cam *cam = platform_get_drvdata(pdev);
++
++	v4l2_async_nf_unregister(&cam->notifier);
++	v4l2_async_nf_cleanup(&cam->notifier);
++	video_unregister_device(&cam->vdev);
++	v4l2_ctrl_handler_free(&cam->ctrls);
++	v4l2_device_unregister(&cam->v4l2_dev);
++}
++
++static const struct of_device_id gm8136_cam_of_match[] = {
++	{ .compatible = "grainmedia,gm8136-cam" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gm8136_cam_of_match);
++
++static struct platform_driver gm8136_cam_driver = {
++	.driver = {
++		.name = "gm8136-cam",
++		.of_match_table = gm8136_cam_of_match,
++	},
++	.probe = gm8136_cam_probe,
++	.remove = gm8136_cam_remove,
++};
++module_platform_driver(gm8136_cam_driver);
++
++MODULE_DESCRIPTION("Grain Media GM8136 ISP328 + VCAP300 V4L2 camera driver");
++MODULE_LICENSE("GPL");

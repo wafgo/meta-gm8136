@@ -1,0 +1,481 @@
+From 6de9343fae3704078521e870dfbdce49eb4fec64 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:43:37 +0100
+Subject: [PATCH 15/42] pinctrl: add Grain Media GM8136 pin controller driver
+
+The PMU holds group based pin mux and pad drive registers.  Expose the
+i2c0, uart0, sd0 and rmii groups and the drive strength through the pin
+controller framework.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ MAINTAINERS                      |   1 +
+ arch/arm/mach-grainmedia/Kconfig |   1 +
+ drivers/pinctrl/Kconfig          |  15 ++
+ drivers/pinctrl/Makefile         |   1 +
+ drivers/pinctrl/pinctrl-gm8136.c | 393 +++++++++++++++++++++++++++++++
+ 5 files changed, 411 insertions(+)
+ create mode 100644 drivers/pinctrl/pinctrl-gm8136.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 37872d2ca..b3f2d2afd 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -11544,6 +11544,7 @@ F:	arch/arm/boot/dts/grainmedia/
+ F:	arch/arm/mach-grainmedia/
+ F:	drivers/clk/clk-gm8136.c
+ F:	drivers/irqchip/irq-ftintc030.c
++F:	drivers/pinctrl/pinctrl-gm8136.c
+ F:	include/dt-bindings/clock/grainmedia,gm8136-pmu.h
+ F:	include/dt-bindings/reset/grainmedia,gm8136-pmu.h
+ 
+diff --git a/arch/arm/mach-grainmedia/Kconfig b/arch/arm/mach-grainmedia/Kconfig
+index 63c91526c..247c48b74 100644
+--- a/arch/arm/mach-grainmedia/Kconfig
++++ b/arch/arm/mach-grainmedia/Kconfig
+@@ -6,6 +6,7 @@ config ARCH_GM8136
+ 	select CPU_FA626TE
+ 	select FARADAY_FTINTC030
+ 	select FTTMR010_TIMER
++	select PINCTRL
+ 	help
+ 	  Support for the Grain Media GM8136 and GM8136S camera SoCs, which
+ 	  use a Faraday FA626TE core.
+diff --git a/drivers/pinctrl/Kconfig b/drivers/pinctrl/Kconfig
+index dc7138302..163172b5a 100644
+--- a/drivers/pinctrl/Kconfig
++++ b/drivers/pinctrl/Kconfig
+@@ -301,6 +301,21 @@ config PINCTRL_GENERIC_MUX
+           Generic pinctrl driver by MULTIPLEXER framework to control on
+           board pin selection.
+ 
++config PINCTRL_GM8136
++	bool "Grain Media GM8136 pin controller"
++	depends on ARCH_GM8136 || COMPILE_TEST
++	depends on HAS_IOMEM
++	depends on OF
++	default ARCH_GM8136
++	select PINMUX
++	select GENERIC_PINCONF
++	select MFD_SYSCON
++	help
++	  This driver controls the pin multiplexing and pad drive strength
++	  of the Grain Media GM8136 and GM8136S camera SoCs.  The controller
++	  is group based and exposes the I2C0, UART0, SD0 and RMII pin groups
++	  and their drive strength configuration.
++
+ config PINCTRL_INGENIC
+ 	bool "Pinctrl driver for the Ingenic JZ47xx SoCs"
+ 	default MACH_INGENIC
+diff --git a/drivers/pinctrl/Makefile b/drivers/pinctrl/Makefile
+index ce0825f4f..0a09bb69c 100644
+--- a/drivers/pinctrl/Makefile
++++ b/drivers/pinctrl/Makefile
+@@ -32,6 +32,7 @@ obj-$(CONFIG_PINCTRL_EP93XX)	+= pinctrl-ep93xx.o
+ obj-$(CONFIG_PINCTRL_EYEQ5)	+= pinctrl-eyeq5.o
+ obj-$(CONFIG_PINCTRL_GEMINI)	+= pinctrl-gemini.o
+ obj-$(CONFIG_PINCTRL_GENERIC_MUX) += pinctrl-generic-mux.o
++obj-$(CONFIG_PINCTRL_GM8136)	+= pinctrl-gm8136.o
+ obj-$(CONFIG_PINCTRL_INGENIC)	+= pinctrl-ingenic.o
+ obj-$(CONFIG_PINCTRL_K210)	+= pinctrl-k210.o
+ obj-$(CONFIG_PINCTRL_K230)	+= pinctrl-k230.o
+diff --git a/drivers/pinctrl/pinctrl-gm8136.c b/drivers/pinctrl/pinctrl-gm8136.c
+new file mode 100644
+index 000000000..05a3c2d9f
+--- /dev/null
++++ b/drivers/pinctrl/pinctrl-gm8136.c
+@@ -0,0 +1,393 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Pin controller driver for the Grain Media GM8136 / GM8136S SoC.
++ *
++ * The PMU holds the pin mux and pad drive strength registers.  The
++ * controller is group based.
++ */
++
++#include <linux/bitops.h>
++#include <linux/err.h>
++#include <linux/mfd/syscon.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++#include <linux/pinctrl/pinconf-generic.h>
++#include <linux/pinctrl/pinconf.h>
++#include <linux/pinctrl/pinctrl.h>
++#include <linux/pinctrl/pinmux.h>
++
++#define GM8136_PMU_DRIVE0		0x40
++#define GM8136_PMU_DRIVE1		0x44
++#define GM8136_PMU_I2C_MUX		0x54
++#define GM8136_PMU_UART0_MUX		0x58
++#define GM8136_PMU_RMII_MUX		0x5c
++#define GM8136_PMU_SYS_CTRL		0x7c
++
++enum {
++	PIN_GPIO0_18,
++	PIN_GPIO0_19,
++	PIN_GPIO0_24,
++	PIN_GPIO0_25,
++	PIN_GPIO0_26,
++	PIN_GPIO0_27,
++	PIN_GPIO1_0,
++	PIN_GPIO1_1,
++	PIN_GPIO1_2,
++	PIN_GPIO1_5,
++	PIN_GPIO1_6,
++	PIN_GPIO1_7,
++	PIN_GPIO1_8,
++	PIN_GPIO1_9,
++	PIN_GPIO1_10,
++	PIN_GPIO1_11,
++	PIN_GPIO1_12,
++	PIN_GPIO1_13,
++	PIN_GPIO1_14,
++	PIN_GPIO1_15,
++	PIN_GPIO1_16,
++	PIN_GPIO1_17,
++};
++
++static const struct pinctrl_pin_desc gm8136_pins[] = {
++	PINCTRL_PIN(PIN_GPIO0_18, "GPIO_0[18]"),
++	PINCTRL_PIN(PIN_GPIO0_19, "GPIO_0[19]"),
++	PINCTRL_PIN(PIN_GPIO0_24, "GPIO_0[24]"),
++	PINCTRL_PIN(PIN_GPIO0_25, "GPIO_0[25]"),
++	PINCTRL_PIN(PIN_GPIO0_26, "GPIO_0[26]"),
++	PINCTRL_PIN(PIN_GPIO0_27, "GPIO_0[27]"),
++	PINCTRL_PIN(PIN_GPIO1_0, "GPIO_1[0]"),
++	PINCTRL_PIN(PIN_GPIO1_1, "GPIO_1[1]"),
++	PINCTRL_PIN(PIN_GPIO1_2, "GPIO_1[2]"),
++	PINCTRL_PIN(PIN_GPIO1_5, "GPIO_1[5]"),
++	PINCTRL_PIN(PIN_GPIO1_6, "GPIO_1[6]"),
++	PINCTRL_PIN(PIN_GPIO1_7, "GPIO_1[7]"),
++	PINCTRL_PIN(PIN_GPIO1_8, "GPIO_1[8]"),
++	PINCTRL_PIN(PIN_GPIO1_9, "GPIO_1[9]"),
++	PINCTRL_PIN(PIN_GPIO1_10, "GPIO_1[10]"),
++	PINCTRL_PIN(PIN_GPIO1_11, "GPIO_1[11]"),
++	PINCTRL_PIN(PIN_GPIO1_12, "GPIO_1[12]"),
++	PINCTRL_PIN(PIN_GPIO1_13, "GPIO_1[13]"),
++	PINCTRL_PIN(PIN_GPIO1_14, "GPIO_1[14]"),
++	PINCTRL_PIN(PIN_GPIO1_15, "GPIO_1[15]"),
++	PINCTRL_PIN(PIN_GPIO1_16, "GPIO_1[16]"),
++	PINCTRL_PIN(PIN_GPIO1_17, "GPIO_1[17]"),
++};
++
++static const unsigned int i2c0_pins[] = {
++	PIN_GPIO0_18, PIN_GPIO0_19,
++};
++
++static const unsigned int uart0_pins[] = {
++	PIN_GPIO1_5, PIN_GPIO1_6,
++};
++
++static const unsigned int sd0_pins[] = {
++	PIN_GPIO1_0, PIN_GPIO1_1, PIN_GPIO1_2,
++	PIN_GPIO0_24, PIN_GPIO0_25, PIN_GPIO0_26, PIN_GPIO0_27,
++};
++
++static const unsigned int rmii0_pins[] = {
++	PIN_GPIO1_7, PIN_GPIO1_8, PIN_GPIO1_9, PIN_GPIO1_10,
++	PIN_GPIO1_11, PIN_GPIO1_12, PIN_GPIO1_13, PIN_GPIO1_14,
++	PIN_GPIO1_15, PIN_GPIO1_16, PIN_GPIO1_17,
++};
++
++struct gm8136_pin_group {
++	const char *name;
++	const unsigned int *pins;
++	unsigned int num_pins;
++	u32 mux_reg;
++	u32 mux_mask;
++	u32 mux_value;
++	u32 sys_mask;
++	u32 sys_value;
++	u32 drive_reg;
++	u32 drive_mask;
++	u8 drive_min_ma;
++	u8 drive_step_ma;
++};
++
++static const struct gm8136_pin_group gm8136_groups[] = {
++	{
++		.name = "i2c0grp",
++		.pins = i2c0_pins,
++		.num_pins = ARRAY_SIZE(i2c0_pins),
++		.mux_reg = GM8136_PMU_I2C_MUX,
++		.mux_mask = GENMASK(25, 22),
++		.mux_value = 5U << 22,
++		.drive_reg = GM8136_PMU_DRIVE0,
++		.drive_mask = GENMASK(13, 12),
++		.drive_min_ma = 2,
++		.drive_step_ma = 2,
++	},
++	{
++		.name = "uart0grp",
++		.pins = uart0_pins,
++		.num_pins = ARRAY_SIZE(uart0_pins),
++		.mux_reg = GM8136_PMU_UART0_MUX,
++		.mux_mask = GENMASK(31, 28),
++		.mux_value = 5U << 28,
++		.drive_reg = GM8136_PMU_DRIVE0,
++		.drive_mask = GENMASK(25, 24),
++		.drive_min_ma = 2,
++		.drive_step_ma = 2,
++	},
++	{
++		.name = "sd0grp",
++		.pins = sd0_pins,
++		.num_pins = ARRAY_SIZE(sd0_pins),
++		.mux_reg = GM8136_PMU_UART0_MUX,
++		.mux_mask = GENMASK(23, 18) | GENMASK(9, 2),
++		.mux_value = 0x540154,
++		.drive_reg = GM8136_PMU_DRIVE0,
++		.drive_mask = GENMASK(5, 4),
++		.drive_min_ma = 4,
++		.drive_step_ma = 4,
++	},
++	{
++		.name = "rmii0grp",
++		.pins = rmii0_pins,
++		.num_pins = ARRAY_SIZE(rmii0_pins),
++		.mux_reg = GM8136_PMU_RMII_MUX,
++		.mux_mask = GENMASK(21, 0),
++		.mux_value = 0x155555,
++		/* RMII instead of RGMII, and the REF_CLK output phase */
++		.sys_mask = BIT(6) | BIT(5),
++		.sys_value = BIT(6),
++		.drive_reg = GM8136_PMU_DRIVE1,
++		.drive_mask = GENMASK(1, 0),
++		.drive_min_ma = 4,
++		.drive_step_ma = 4,
++	},
++};
++
++struct gm8136_pmx {
++	struct regmap *map;
++};
++
++struct gm8136_pmx_func {
++	const char *name;
++	const char * const *groups;
++	unsigned int num_groups;
++};
++
++static const char * const i2c0grps[] = { "i2c0grp" };
++static const char * const uart0grps[] = { "uart0grp" };
++static const char * const sd0grps[] = { "sd0grp" };
++static const char * const rmii0grps[] = { "rmii0grp" };
++
++static const struct gm8136_pmx_func gm8136_functions[] = {
++	{ "i2c0", i2c0grps, ARRAY_SIZE(i2c0grps) },
++	{ "uart0", uart0grps, ARRAY_SIZE(uart0grps) },
++	{ "sd0", sd0grps, ARRAY_SIZE(sd0grps) },
++	{ "rmii", rmii0grps, ARRAY_SIZE(rmii0grps) },
++};
++
++static int gm8136_get_groups_count(struct pinctrl_dev *pctldev)
++{
++	return ARRAY_SIZE(gm8136_groups);
++}
++
++static const char *gm8136_get_group_name(struct pinctrl_dev *pctldev,
++					 unsigned int selector)
++{
++	return gm8136_groups[selector].name;
++}
++
++static int gm8136_get_group_pins(struct pinctrl_dev *pctldev,
++				 unsigned int selector,
++				 const unsigned int **pins,
++				 unsigned int *num_pins)
++{
++	*pins = gm8136_groups[selector].pins;
++	*num_pins = gm8136_groups[selector].num_pins;
++
++	return 0;
++}
++
++static const struct pinctrl_ops gm8136_pctrl_ops = {
++	.get_groups_count = gm8136_get_groups_count,
++	.get_group_name = gm8136_get_group_name,
++	.get_group_pins = gm8136_get_group_pins,
++	.dt_node_to_map = pinconf_generic_dt_node_to_map_all,
++	.dt_free_map = pinconf_generic_dt_free_map,
++};
++
++static int gm8136_pmx_set_mux(struct pinctrl_dev *pctldev,
++			      unsigned int selector, unsigned int group)
++{
++	struct gm8136_pmx *pmx = pinctrl_dev_get_drvdata(pctldev);
++	const struct gm8136_pin_group *grp = &gm8136_groups[group];
++	int ret;
++
++	if (grp->sys_mask) {
++		ret = regmap_update_bits(pmx->map, GM8136_PMU_SYS_CTRL,
++					 grp->sys_mask, grp->sys_value);
++		if (ret)
++			return ret;
++	}
++
++	return regmap_update_bits(pmx->map, grp->mux_reg, grp->mux_mask,
++				  grp->mux_value);
++}
++
++static int gm8136_pmx_get_funcs_count(struct pinctrl_dev *pctldev)
++{
++	return ARRAY_SIZE(gm8136_functions);
++}
++
++static const char *gm8136_pmx_get_func_name(struct pinctrl_dev *pctldev,
++					    unsigned int selector)
++{
++	return gm8136_functions[selector].name;
++}
++
++static int gm8136_pmx_get_groups(struct pinctrl_dev *pctldev,
++				 unsigned int selector,
++				 const char * const **groups,
++				 unsigned int * const num_groups)
++{
++	*groups = gm8136_functions[selector].groups;
++	*num_groups = gm8136_functions[selector].num_groups;
++
++	return 0;
++}
++
++static const struct pinmux_ops gm8136_pmx_ops = {
++	.get_functions_count = gm8136_pmx_get_funcs_count,
++	.get_function_name = gm8136_pmx_get_func_name,
++	.get_function_groups = gm8136_pmx_get_groups,
++	.set_mux = gm8136_pmx_set_mux,
++};
++
++static int gm8136_drive_to_field(const struct gm8136_pin_group *grp,
++				 unsigned int ma, unsigned int *field)
++{
++	if (ma < grp->drive_min_ma ||
++	    ma > grp->drive_min_ma + 3 * grp->drive_step_ma ||
++	    (ma - grp->drive_min_ma) % grp->drive_step_ma)
++		return -EINVAL;
++
++	*field = (ma - grp->drive_min_ma) / grp->drive_step_ma;
++
++	return 0;
++}
++
++static int gm8136_pinconf_group_set(struct pinctrl_dev *pctldev,
++				    unsigned int selector,
++				    unsigned long *configs,
++				    unsigned int num_configs)
++{
++	struct gm8136_pmx *pmx = pinctrl_dev_get_drvdata(pctldev);
++	const struct gm8136_pin_group *grp = &gm8136_groups[selector];
++	unsigned int field;
++	int i, ret;
++
++	for (i = 0; i < num_configs; i++) {
++		if (pinconf_to_config_param(configs[i]) !=
++		    PIN_CONFIG_DRIVE_STRENGTH)
++			return -ENOTSUPP;
++
++		ret = gm8136_drive_to_field(grp,
++					    pinconf_to_config_argument(configs[i]),
++					    &field);
++		if (ret)
++			return ret;
++
++		ret = regmap_update_bits(pmx->map, grp->drive_reg,
++					 grp->drive_mask,
++					 field << (ffs(grp->drive_mask) - 1));
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int gm8136_pinconf_group_get(struct pinctrl_dev *pctldev,
++				    unsigned int selector,
++				    unsigned long *config)
++{
++	struct gm8136_pmx *pmx = pinctrl_dev_get_drvdata(pctldev);
++	const struct gm8136_pin_group *grp = &gm8136_groups[selector];
++	unsigned int field;
++	u32 val;
++	int ret;
++
++	if (pinconf_to_config_param(*config) != PIN_CONFIG_DRIVE_STRENGTH)
++		return -ENOTSUPP;
++
++	ret = regmap_read(pmx->map, grp->drive_reg, &val);
++	if (ret)
++		return ret;
++
++	field = (val & grp->drive_mask) >> (ffs(grp->drive_mask) - 1);
++	*config = pinconf_to_config_packed(PIN_CONFIG_DRIVE_STRENGTH,
++					   grp->drive_min_ma +
++					   field * grp->drive_step_ma);
++
++	return 0;
++}
++
++static const struct pinconf_ops gm8136_pinconf_ops = {
++	.is_generic = true,
++	.pin_config_group_get = gm8136_pinconf_group_get,
++	.pin_config_group_set = gm8136_pinconf_group_set,
++};
++
++static const struct pinctrl_desc gm8136_pinctrl_desc = {
++	.name = "gm8136-pinctrl",
++	.pins = gm8136_pins,
++	.npins = ARRAY_SIZE(gm8136_pins),
++	.pctlops = &gm8136_pctrl_ops,
++	.pmxops = &gm8136_pmx_ops,
++	.confops = &gm8136_pinconf_ops,
++	.owner = THIS_MODULE,
++};
++
++static int gm8136_pinctrl_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct gm8136_pmx *pmx;
++	struct pinctrl_dev *pctl;
++
++	if (!dev->parent)
++		return dev_err_probe(dev, -ENODEV, "no parent PMU\n");
++
++	pmx = devm_kzalloc(dev, sizeof(*pmx), GFP_KERNEL);
++	if (!pmx)
++		return -ENOMEM;
++
++	pmx->map = syscon_node_to_regmap(dev->parent->of_node);
++	if (IS_ERR(pmx->map))
++		return dev_err_probe(dev, PTR_ERR(pmx->map),
++				     "no PMU regmap\n");
++
++	pctl = devm_pinctrl_register(dev, &gm8136_pinctrl_desc, pmx);
++	if (IS_ERR(pctl))
++		return dev_err_probe(dev, PTR_ERR(pctl),
++				     "failed to register pinctrl\n");
++
++	return 0;
++}
++
++static const struct of_device_id gm8136_pinctrl_of_match[] = {
++	{ .compatible = "grainmedia,gm8136-pinctrl" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gm8136_pinctrl_of_match);
++
++static struct platform_driver gm8136_pinctrl_driver = {
++	.driver = {
++		.name = "gm8136-pinctrl",
++		.of_match_table = gm8136_pinctrl_of_match,
++		.suppress_bind_attrs = true,
++	},
++	.probe = gm8136_pinctrl_probe,
++};
++builtin_platform_driver(gm8136_pinctrl_driver);
++
++MODULE_DESCRIPTION("Grain Media GM8136 pin controller");
++MODULE_LICENSE("GPL");

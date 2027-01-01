@@ -1,0 +1,35 @@
+From 296fd95efdd44e69b4433717693dc0af4676c47e Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:43:44 +0100
+Subject: [PATCH 18/42] net: ftgmac100: enable optional MAC clock
+
+The GM8136 provides the MAC clock through the SoC PMU.  Enable the
+optional unnamed clock on non-Aspeed platforms.
+
+Tested on a TriVision camera with the IP101G PHY at 100 Mbit/s.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ drivers/net/ethernet/faraday/ftgmac100.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/net/ethernet/faraday/ftgmac100.c b/drivers/net/ethernet/faraday/ftgmac100.c
+index 6d2fe5c2f..661919f81 100644
+--- a/drivers/net/ethernet/faraday/ftgmac100.c
++++ b/drivers/net/ethernet/faraday/ftgmac100.c
+@@ -2010,6 +2010,14 @@ static int ftgmac100_probe(struct platform_device *pdev)
+ 	priv->rx_pause = true;
+ 	priv->aneg_pause = true;
+ 
++	/* The MAC registers need the clock, so enable it before the first access. */
++	if (priv->mac_id == FTGMAC100_FARADAY) {
++		priv->clk = devm_clk_get_optional_enabled(priv->dev, NULL);
++		if (IS_ERR(priv->clk))
++			return dev_err_probe(priv->dev, PTR_ERR(priv->clk),
++					     "failed to get clock\n");
++	}
++
+ 	/* MAC address from chip or random one */
+ 	err = ftgmac100_initial_mac(priv);
+ 	if (err)

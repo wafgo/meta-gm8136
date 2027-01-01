@@ -1,0 +1,497 @@
+From 0f4ba122eb806af9c6ec7eb3e35e2c22b1b0a908 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:44:37 +0100
+Subject: [PATCH 38/42] ARM: dts: gm8136: add peripheral nodes
+
+Add the PMU, I2C, internal RTC, SPI, USB, SDHCI, GPIO, Ethernet,
+watchdog, SAR ADC, ADDA308 audio codec and FTSSP010 I2S nodes to the SoC
+device tree.  The TriVision board enables the blocks it uses and adds
+the ISL1208 RTC, IP101G PHY with reset GPIO, SPI NOR partitions
+(read-only), pin groups, LEDs, reset/WPS buttons and simple-audio-card.
+
+The drivers and bindings are in separate series.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ .../dts/grainmedia/grainmedia-gm8136.dtsi     | 182 ++++++++++++--
+ .../boot/dts/grainmedia/trivision-camera.dts  | 228 +++++++++++++++++-
+ 2 files changed, 391 insertions(+), 19 deletions(-)
+
+diff --git a/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi b/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
+index 60815543d..130ee76b0 100644
+--- a/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
++++ b/arch/arm/boot/dts/grainmedia/grainmedia-gm8136.dtsi
+@@ -5,7 +5,9 @@
+  * DDR is remapped to physical address 0 by the boot ROM loader (nsboot).
+  */
+ 
++#include <dt-bindings/clock/grainmedia,gm8136-pmu.h>
+ #include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/reset/grainmedia,gm8136-pmu.h>
+ 
+ / {
+ 	#address-cells = <1>;
+@@ -16,15 +18,6 @@ aliases {
+ 		serial0 = &uart0;
+ 	};
+ 
+-	clocks {
+-		pclk: pclk {
+-			compatible = "fixed-clock";
+-			#clock-cells = <0>;
+-			clock-frequency = <25000000>;
+-			clock-output-names = "pclk";
+-		};
+-	};
+-
+ 	cpus {
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;
+@@ -36,34 +29,187 @@ cpu@0 {
+ 		};
+ 	};
+ 
++	osc_xtal: clock-xtal {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++	};
++
++	osc_rtc: clock-rtc {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++	};
++
+ 	soc {
+ 		compatible = "simple-bus";
+ 		#address-cells = <1>;
+ 		#size-cells = <1>;
+ 		ranges;
+ 
+-		intc: interrupt-controller@96000000 {
+-			compatible = "grainmedia,gm8136-intc", "faraday,ftintc030";
+-			reg = <0x96000000 0x1000>;
+-			interrupt-controller;
+-			#interrupt-cells = <2>;
+-		};
+-
+ 		uart0: serial@90700000 {
+ 			compatible = "ns16550a";
+ 			reg = <0x90700000 0x1000>;
+ 			reg-shift = <2>;
+ 			reg-io-width = <4>;
+-			clock-frequency = <25000000>;
++			clocks = <&pmu GM8136_CLK_UART>;
++			assigned-clocks = <&pmu GM8136_CLK_UART>;
++			assigned-clock-rates = <25000000>;
+ 			interrupts = <21 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
++		saradc: adc@90a00000 {
++			compatible = "grainmedia,gm8136-saradc";
++			reg = <0x90a00000 0x1000>;
++			interrupts = <35 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pmu GM8136_CLK_SARADC>,
++				 <&pmu GM8136_CLK_SARADC_APB>;
++			clock-names = "adc", "apb";
++			assigned-clocks = <&pmu GM8136_CLK_SARADC>;
++			assigned-clock-rates = <750000>;
++			#io-channel-cells = <1>;
++			status = "disabled";
++		};
++
++		adda: audio-codec@90b00000 {
++			compatible = "grainmedia,gm8136-adda308";
++			reg = <0x90b00000 0x1000>;
++			clocks = <&pmu GM8136_CLK_ADDA_MCLK>,
++				 <&pmu GM8136_CLK_ADDA_APB>;
++			clock-names = "mclk", "apb";
++			assigned-clocks = <&pmu GM8136_CLK_ADDA_MCLK>;
++			assigned-clock-rates = <24000000>;
++			#sound-dai-cells = <0>;
++			status = "disabled";
++		};
++
++		pmu: system-controller@90c00000 {
++			compatible = "grainmedia,gm8136-pmu", "syscon", "simple-mfd";
++			reg = <0x90c00000 0x1000>;
++			clocks = <&osc_xtal>, <&osc_rtc>;
++			clock-names = "xtal", "rtc";
++			#clock-cells = <1>;
++			#reset-cells = <1>;
++
++			pinctrl: pinctrl {
++				compatible = "grainmedia,gm8136-pinctrl";
++			};
++
++			usb_phy0: usb-phy {
++				compatible = "grainmedia,gm8136-usb-phy";
++				clocks = <&pmu GM8136_CLK_USB_PHY>;
++				#phy-cells = <0>;
++			};
++		};
++
+ 		timer: timer@90d00000 {
+ 			compatible = "grainmedia,gm8136-timer";
+ 			reg = <0x90d00000 0x1000>;
+ 			interrupts = <14 IRQ_TYPE_LEVEL_HIGH>;
+-			clocks = <&pclk>;
++			clocks = <&pmu GM8136_CLK_APB>;
++			clock-names = "PCLK";
++		};
++
++		watchdog: watchdog@90e00000 {
++			compatible = "grainmedia,gm8136-watchdog", "faraday,ftwdt010";
++			reg = <0x90e00000 0x1000>;
++			interrupts = <16 IRQ_TYPE_LEVEL_HIGH>;
++		};
++
++		gpio0: gpio@91000000 {
++			compatible = "grainmedia,gm8136-gpio", "faraday,ftgpio010";
++			reg = <0x91000000 0x1000>;
++			interrupts = <13 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pmu GM8136_CLK_GPIO0>;
++			gpio-controller;
++			#gpio-cells = <2>;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++
++		i2c0: i2c@91200000 {
++			compatible = "grainmedia,gm8136-i2c", "faraday,ftiic010";
++			reg = <0x91200000 0x1000>;
++			interrupts = <18 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pmu GM8136_CLK_I2C>;
++			clock-frequency = <100000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		ssp0: i2s@91300000 {
++			compatible = "grainmedia,gm8136-i2s", "faraday,ftssp010-i2s";
++			reg = <0x91300000 0x1000>;
++			interrupts = <6 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pmu GM8136_CLK_SSP0>;
++			assigned-clocks = <&pmu GM8136_CLK_SSP0>;
++			assigned-clock-rates = <24000000>;
++			#sound-dai-cells = <0>;
++			status = "disabled";
++		};
++
++		gpio1: gpio@91900000 {
++			compatible = "grainmedia,gm8136-gpio", "faraday,ftgpio010";
++			reg = <0x91900000 0x1000>;
++			interrupts = <63 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pmu GM8136_CLK_GPIO1>;
++			gpio-controller;
++			#gpio-cells = <2>;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++
++		ftrtc011: rtc@91c00000 {
++			compatible = "grainmedia,gm8136-rtc", "faraday,ftrtc011";
++			reg = <0x91c00000 0x1000>;
++			interrupts = <50 IRQ_TYPE_LEVEL_HIGH>, <51 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pmu GM8136_CLK_RTC>;
++		};
++
++		spi0: spi@92300000 {
++			compatible = "grainmedia,gm8136-spi", "faraday,ftspi020";
++			reg = <0x92300000 0x1000>;
++			interrupts = <54 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pmu GM8136_CLK_SPI>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		ethernet0: ethernet@92500000 {
++			compatible = "grainmedia,gm8136-mac", "faraday,ftgmac100";
++			reg = <0x92500000 0x1000>;
++			interrupts = <3 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pmu GM8136_CLK_RMII_MAC>;
++			resets = <&pmu GM8136_RESET_MAC>;
++			status = "disabled";
++		};
++
++		mmc0: mmc@92800000 {
++			compatible = "grainmedia,gm8136-sdhci", "faraday,ftsdc021";
++			reg = <0x92800000 0x1000>;
++			interrupts = <15 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pmu GM8136_CLK_SDC>;
++			assigned-clocks = <&pmu GM8136_CLK_SDC>;
++			assigned-clock-rates = <100000000>;
++			status = "disabled";
++		};
++
++		usb0: usb@93000000 {
++			compatible = "grainmedia,gm8136-fotg210", "faraday,fotg210";
++			reg = <0x93000000 0x1000>;
++			interrupts = <9 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&pmu GM8136_CLK_USB>;
+ 			clock-names = "PCLK";
++			phys = <&usb_phy0>;
++			phy-names = "usb2-phy";
++			status = "disabled";
++		};
++
++		intc: interrupt-controller@96000000 {
++			compatible = "grainmedia,gm8136-intc", "faraday,ftintc030";
++			reg = <0x96000000 0x1000>;
++			interrupt-controller;
++			#interrupt-cells = <2>;
+ 		};
+ 	};
+ };
+diff --git a/arch/arm/boot/dts/grainmedia/trivision-camera.dts b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+index 6b4242be9..2a4758379 100644
+--- a/arch/arm/boot/dts/grainmedia/trivision-camera.dts
++++ b/arch/arm/boot/dts/grainmedia/trivision-camera.dts
+@@ -5,18 +5,244 @@
+ 
+ /dts-v1/;
+ 
++#include <dt-bindings/clock/grainmedia,gm8136-pmu.h>
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/linux-event-codes.h>
++#include <dt-bindings/leds/common.h>
++
+ #include "grainmedia-gm8136.dtsi"
+ 
+ / {
+-	model = "TriVision";
++	model = "TriVision Camera";
+ 	compatible = "trivision,camera", "grainmedia,gm8136s", "grainmedia,gm8136";
+ 
++	aliases {
++		mmc0 = &mmc0;
++		rtc0 = &isl1208;
++		rtc1 = &ftrtc011;
++		spi0 = &spi0;
++	};
++
+ 	chosen {
+ 		stdout-path = "serial0:115200n8";
+ 	};
+ 
++	gpio-keys {
++		compatible = "gpio-keys";
++
++		button-reset {
++			label = "reset";
++			linux,code = <KEY_RESTART>;
++			gpios = <&gpio0 28 GPIO_ACTIVE_LOW>;
++			debounce-interval = <50>;
++		};
++
++		button-wps {
++			label = "wps";
++			linux,code = <KEY_WPS_BUTTON>;
++			gpios = <&gpio0 29 GPIO_ACTIVE_LOW>;
++			debounce-interval = <50>;
++		};
++	};
++
++	leds {
++		compatible = "gpio-leds";
++
++		led-lan {
++			function = LED_FUNCTION_LAN;
++			color = <LED_COLOR_ID_GREEN>;
++			gpios = <&gpio0 31 GPIO_ACTIVE_LOW>;
++		};
++
++		led-wlan {
++			function = LED_FUNCTION_WLAN;
++			color = <LED_COLOR_ID_GREEN>;
++			gpios = <&gpio1 20 GPIO_ACTIVE_LOW>;
++		};
++
++		led-wps {
++			function = LED_FUNCTION_WPS;
++			color = <LED_COLOR_ID_BLUE>;
++			gpios = <&gpio1 19 GPIO_ACTIVE_LOW>;
++		};
++
++		led-ir {
++			function = LED_FUNCTION_INDICATOR;
++			color = <LED_COLOR_ID_IR>;
++			gpios = <&gpio1 22 GPIO_ACTIVE_LOW>;
++			default-state = "off";
++		};
++	};
++
+ 	memory@0 {
+ 		device_type = "memory";
+ 		reg = <0x0 0x8000000>;
+ 	};
++
++	sound {
++		compatible = "simple-audio-card";
++		simple-audio-card,name = "TriVision-Audio";
++		simple-audio-card,format = "i2s";
++		simple-audio-card,bitclock-master = <&sound_codec>;
++		simple-audio-card,frame-master = <&sound_codec>;
++
++		sound_cpu: simple-audio-card,cpu {
++			sound-dai = <&ssp0>;
++		};
++
++		sound_codec: simple-audio-card,codec {
++			sound-dai = <&adda>;
++		};
++	};
++};
++
++&adda {
++	status = "okay";
++};
++
++&ethernet0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&rmii_pins>;
++	assigned-clocks = <&pmu GM8136_CLK_RMII_MAC>;
++	assigned-clock-rates = <50000000>;
++	phy-mode = "rmii";
++	phy-handle = <&phy0>;
++	status = "okay";
++
++	mdio {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		phy0: ethernet-phy@0 {
++			reg = <0>;
++			reset-gpios = <&gpio1 18 GPIO_ACTIVE_LOW>;
++			reset-assert-us = <10000>;
++			reset-deassert-us = <30000>;
++		};
++	};
++};
++
++/* The RTC reference is derived from PLL3 through the ADDA divider. */
++&ftrtc011 {
++	assigned-clocks = <&pmu GM8136_CLK_RTC_SRC>;
++	assigned-clock-parents = <&pmu GM8136_CLK_ADDA_DIV2>;
++	assigned-clock-rates = <32768>;
++};
++
++&gpio1 {
++	gpio-line-names =
++		"", "", "", "", "", "", "", "",
++		"", "", "", "", "", "", "", "",
++		"", "", "eth-phy-reset", "led-wps", "led-wlan", "", "led-ir", "",
++		"ab628-sda", "", "ab628-scl", "", "ircut-0", "ircut-1";
++};
++
++&i2c0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c0_pins>;
++	status = "okay";
++
++	isl1208: rtc@6f {
++		compatible = "isil,isl1208";
++		reg = <0x6f>;
++	};
++};
++
++&mmc0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&sd0_pins>;
++	bus-width = <4>;
++	max-frequency = <50000000>;
++	no-1-8-v;
++	status = "okay";
++};
++
++&osc_rtc {
++	clock-frequency = <32768>;
++};
++
++&osc_xtal {
++	clock-frequency = <30000000>;
++};
++
++&pinctrl {
++	i2c0_pins: i2c0-pins {
++		function = "i2c0";
++		groups = "i2c0grp";
++	};
++
++	uart0_pins: uart0-pins {
++		function = "uart0";
++		groups = "uart0grp";
++	};
++
++	sd0_pins: sd0-pins {
++		function = "sd0";
++		groups = "sd0grp";
++		drive-strength = <12>;
++	};
++
++	rmii_pins: rmii-pins {
++		function = "rmii";
++		groups = "rmii0grp";
++		drive-strength = <16>;
++	};
++};
++
++&saradc {
++	status = "okay";
++};
++
++&spi0 {
++	status = "okay";
++
++	flash@0 {
++		compatible = "winbond,w25q128", "jedec,spi-nor";
++		reg = <0>;
++		spi-max-frequency = <45000000>;
++
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			partition@0 {
++				label = "boot";
++				reg = <0x0 0x20000>;
++				read-only;
++			};
++
++			partition@20000 {
++				label = "firmware";
++				reg = <0x20000 0xfc0000>;
++				read-only;
++			};
++
++			partition@fe0000 {
++				label = "param";
++				reg = <0xfe0000 0x10000>;
++				read-only;
++			};
++
++			partition@ff0000 {
++				label = "config";
++				reg = <0xff0000 0x10000>;
++				read-only;
++			};
++		};
++	};
++};
++
++&ssp0 {
++	status = "okay";
++};
++
++&uart0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&uart0_pins>;
++};
++
++&usb0 {
++	dr_mode = "host";
++	status = "okay";
+ };

@@ -1,0 +1,122 @@
+From 4bc858e824e8be4c1e41bfe8983ab0e83e69f120 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 21:56:18 +0100
+Subject: [PATCH 07/42] clocksource/drivers/fttmr010: add Grain Media GM8136
+ support
+
+Add a GM8136 variant of the FTTMR010 timer with active high interrupt
+masks and write-one-to-clear status, selected by the
+grainmedia,gm8136-timer compatible.  The existing variants are
+unchanged.
+
+Tested on a TriVision camera as clocksource and clockevent.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ drivers/clocksource/timer-fttmr010.c | 50 ++++++++++++++++++++++------
+ 1 file changed, 39 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/clocksource/timer-fttmr010.c b/drivers/clocksource/timer-fttmr010.c
+index c2553851e..d16ec2daa 100644
+--- a/drivers/clocksource/timer-fttmr010.c
++++ b/drivers/clocksource/timer-fttmr010.c
+@@ -100,6 +100,7 @@ struct fttmr010 {
+ 	void __iomem *base;
+ 	unsigned int tick_rate;
+ 	bool is_aspeed;
++	bool is_gm8136;
+ 	u32 t1_enable_val;
+ 	struct clock_event_device clkevt;
+ 	int (*timer_shutdown)(struct clock_event_device *evt);
+@@ -206,11 +207,19 @@ static int fttmr010_timer_set_oneshot(struct clock_event_device *evt)
+ 	} else {
+ 		writel(0, fttmr010->base + TIMER1_LOAD);
+ 
+-		/* Enable interrupt */
+-		cr = readl(fttmr010->base + TIMER_INTR_MASK);
+-		cr &= ~(TIMER_1_INT_OVERFLOW | TIMER_1_INT_MATCH2);
+-		cr |= TIMER_1_INT_MATCH1;
+-		writel(cr, fttmr010->base + TIMER_INTR_MASK);
++		if (fttmr010->is_gm8136) {
++			/* GM813x: mask bits are active high. */
++			writel(TIMER_INT_ALL_MASK,
++			       fttmr010->base + TIMER_INTR_STATE);
++			writel(TIMER_INT_ALL_MASK & ~TIMER_1_INT_MATCH1,
++			       fttmr010->base + TIMER_INTR_MASK);
++		} else {
++			/* Enable interrupt */
++			cr = readl(fttmr010->base + TIMER_INTR_MASK);
++			cr &= ~(TIMER_1_INT_OVERFLOW | TIMER_1_INT_MATCH2);
++			cr |= TIMER_1_INT_MATCH1;
++			writel(cr, fttmr010->base + TIMER_INTR_MASK);
++		}
+ 	}
+ 
+ 	return 0;
+@@ -233,11 +242,18 @@ static int fttmr010_timer_set_periodic(struct clock_event_device *evt)
+ 		writel(cr, fttmr010->base + TIMER1_COUNT);
+ 		writel(cr, fttmr010->base + TIMER1_LOAD);
+ 
+-		/* Enable interrupt on overflow */
+-		cr = readl(fttmr010->base + TIMER_INTR_MASK);
+-		cr &= ~(TIMER_1_INT_MATCH1 | TIMER_1_INT_MATCH2);
+-		cr |= TIMER_1_INT_OVERFLOW;
+-		writel(cr, fttmr010->base + TIMER_INTR_MASK);
++		if (fttmr010->is_gm8136) {
++			writel(TIMER_INT_ALL_MASK,
++			       fttmr010->base + TIMER_INTR_STATE);
++			writel(TIMER_INT_ALL_MASK & ~TIMER_1_INT_OVERFLOW,
++			       fttmr010->base + TIMER_INTR_MASK);
++		} else {
++			/* Enable interrupt on overflow */
++			cr = readl(fttmr010->base + TIMER_INTR_MASK);
++			cr &= ~(TIMER_1_INT_MATCH1 | TIMER_1_INT_MATCH2);
++			cr |= TIMER_1_INT_OVERFLOW;
++			writel(cr, fttmr010->base + TIMER_INTR_MASK);
++		}
+ 	}
+ 
+ 	/* Start the timer */
+@@ -254,6 +270,11 @@ static int fttmr010_timer_set_periodic(struct clock_event_device *evt)
+ static irqreturn_t fttmr010_timer_interrupt(int irq, void *dev_id)
+ {
+ 	struct clock_event_device *evt = dev_id;
++	struct fttmr010 *fttmr010 = to_fttmr010(evt);
++
++	if (fttmr010->is_gm8136)
++		writel(TIMER_INT_ALL_MASK,
++		       fttmr010->base + TIMER_INTR_STATE);
+ 
+ 	evt->event_handler(evt);
+ 	return IRQ_HANDLED;
+@@ -302,6 +323,8 @@ static int __init fttmr010_common_init(struct device_node *np,
+ 		goto out_disable_clock;
+ 	}
+ 	fttmr010->tick_rate = clk_get_rate(clk);
++	fttmr010->is_gm8136 =
++		of_device_is_compatible(np, "grainmedia,gm8136-timer");
+ 
+ 	fttmr010->base = of_iomap(np, 0);
+ 	if (!fttmr010->base) {
+@@ -331,7 +354,11 @@ static int __init fttmr010_common_init(struct device_node *np,
+ 		 * Reset the interrupt mask and status
+ 		 */
+ 		writel(TIMER_INT_ALL_MASK, fttmr010->base + TIMER_INTR_MASK);
+-		writel(0, fttmr010->base + TIMER_INTR_STATE);
++		if (fttmr010->is_gm8136)
++			writel(TIMER_INT_ALL_MASK,
++			       fttmr010->base + TIMER_INTR_STATE);
++		else
++			writel(0, fttmr010->base + TIMER_INTR_STATE);
+ 	}
+ 
+ 	/*
+@@ -454,6 +481,7 @@ static __init int fttmr010_timer_init(struct device_node *np)
+ }
+ 
+ TIMER_OF_DECLARE(fttmr010, "faraday,fttmr010", fttmr010_timer_init);
++TIMER_OF_DECLARE(gm8136, "grainmedia,gm8136-timer", fttmr010_timer_init);
+ TIMER_OF_DECLARE(gemini, "cortina,gemini-timer", fttmr010_timer_init);
+ TIMER_OF_DECLARE(moxart, "moxa,moxart-timer", fttmr010_timer_init);
+ TIMER_OF_DECLARE(ast2400, "aspeed,ast2400-timer", aspeed_timer_init);

@@ -1,0 +1,414 @@
+From bbf1a354e705c8a985a9d01087a7c136801e853e Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 22:44:12 +0100
+Subject: [PATCH 25/42] spi: add Faraday FTSPI020 controller driver
+
+The FTSPI020 is driven through spi-mem.  Command completion raises an
+interrupt; the FIFO is polled and accessed byte by byte through the
+word-wide data port.  Only single-line SPI transfers are supported.
+
+Tested on a TriVision camera: FNV checksums of all four SPI flash
+partitions match the host dump.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ MAINTAINERS                |   1 +
+ drivers/spi/Kconfig        |  10 ++
+ drivers/spi/Makefile       |   1 +
+ drivers/spi/spi-ftspi020.c | 341 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 353 insertions(+)
+ create mode 100644 drivers/spi/spi-ftspi020.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 8d805d37e..586593143 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -11551,6 +11551,7 @@ F:	drivers/irqchip/irq-ftintc030.c
+ F:	drivers/phy/phy-gm8136-usb.c
+ F:	drivers/pinctrl/pinctrl-gm8136.c
+ F:	drivers/rtc/rtc-ftrtc011.c
++F:	drivers/spi/spi-ftspi020.c
+ F:	include/dt-bindings/clock/grainmedia,gm8136-pmu.h
+ F:	include/dt-bindings/reset/grainmedia,gm8136-pmu.h
+ 
+diff --git a/drivers/spi/Kconfig b/drivers/spi/Kconfig
+index 49088e588..3507e1a7c 100644
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -481,6 +481,16 @@ config SPI_FSL_SPI
+ 	  This also enables using the Aeroflex Gaisler GRLIB SPI controller in
+ 	  master mode.
+ 
++config SPI_FTSPI020
++	tristate "Faraday FTSPI020 SPI flash controller"
++	depends on ARCH_GM8136 || COMPILE_TEST
++	select SPI_MEM
++	help
++	  This enables support for the Faraday FTSPI020 SPI flash
++	  controller found on Grain Media GM8136 SoCs. The controller
++	  executes one flash command at a time from a command queue and
++	  transfers data through a FIFO data port.
++
+ config SPI_GXP
+ 	tristate "GXP SPI driver"
+ 	depends on ARCH_HPE || COMPILE_TEST
+diff --git a/drivers/spi/Makefile b/drivers/spi/Makefile
+index b493f50b9..68cbcfb19 100644
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -67,6 +67,7 @@ obj-$(CONFIG_SPI_FSL_ESPI)		+= spi-fsl-espi.o
+ obj-$(CONFIG_SPI_FSL_LPSPI)		+= spi-fsl-lpspi.o
+ obj-$(CONFIG_SPI_FSL_QUADSPI)		+= spi-fsl-qspi.o
+ obj-$(CONFIG_SPI_FSL_SPI)		+= spi-fsl-spi.o
++obj-$(CONFIG_SPI_FTSPI020)		+= spi-ftspi020.o
+ obj-$(CONFIG_SPI_GPIO)			+= spi-gpio.o
+ obj-$(CONFIG_SPI_GXP)			+= spi-gxp.o
+ obj-$(CONFIG_SPI_HISI_KUNPENG)		+= spi-hisi-kunpeng.o
+diff --git a/drivers/spi/spi-ftspi020.c b/drivers/spi/spi-ftspi020.c
+new file mode 100644
+index 000000000..a183be41e
+--- /dev/null
++++ b/drivers/spi/spi-ftspi020.c
+@@ -0,0 +1,341 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Faraday FTSPI020 SPI flash controller driver
++ *
++ * The FTSPI020 executes one flash command at a time from a four word
++ * command queue.  Data is transferred through a FIFO data port.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/spi/spi.h>
++#include <linux/spi/spi-mem.h>
++
++#define FTSPI020_REG_CMD0		0x00
++#define FTSPI020_REG_CMD1		0x04
++#define FTSPI020_REG_CMD2		0x08
++#define FTSPI020_REG_CMD3		0x0c
++#define FTSPI020_REG_CTRL		0x10
++#define FTSPI020_REG_STS		0x18
++#define FTSPI020_REG_ICR		0x20
++#define FTSPI020_REG_ISR		0x24
++#define FTSPI020_REG_REVISION		0x50
++#define FTSPI020_REG_FEATURE		0x54
++#define FTSPI020_REG_DATA_PORT		0x100
++
++#define FTSPI020_CMD1_OPCODE_LEN	GENMASK(25, 24)
++#define FTSPI020_CMD1_DUMMY_CYCLES	GENMASK(23, 16)
++#define FTSPI020_CMD1_ADDR_LEN		GENMASK(2, 0)
++
++#define FTSPI020_CMD3_OPCODE		GENMASK(31, 24)
++#define FTSPI020_CMD3_CE		GENMASK(9, 8)
++#define FTSPI020_CMD3_WRITE		BIT(1)
++#define FTSPI020_CMD3_CMD_COMPLETE	BIT(0)
++
++#define FTSPI020_CTRL_ABORT		BIT(8)
++#define FTSPI020_CTRL_MODE3		BIT(4)
++#define FTSPI020_CTRL_DIV		GENMASK(1, 0)
++#define FTSPI020_CTRL_DIV2		0
++#define FTSPI020_CTRL_DIV4		1
++#define FTSPI020_CTRL_DIV6		2
++#define FTSPI020_CTRL_DIV8		3
++
++#define FTSPI020_STS_TX_READY		BIT(0)
++#define FTSPI020_STS_RX_READY		BIT(1)
++
++#define FTSPI020_ICR_INT		BIT(1)
++#define FTSPI020_ISR_CMD_COMPLETE	BIT(0)
++
++#define FTSPI020_FEATURE_RX_FIFO_DEPTH	GENMASK(15, 8)
++#define FTSPI020_FEATURE_TX_FIFO_DEPTH	GENMASK(7, 0)
++
++#define FTSPI020_MAX_DUMMY_CYCLES	32
++#define FTSPI020_FIFO_TIMEOUT_US	(100 * USEC_PER_MSEC)
++#define FTSPI020_CMD_TIMEOUT_US		(100 * USEC_PER_MSEC)
++
++struct ftspi020 {
++	struct device		*dev;
++	void __iomem		*base;
++	struct clk		*clk;
++	unsigned long		clk_rate;
++	unsigned int		tx_fifo_bytes;
++	unsigned int		rx_fifo_bytes;
++	struct completion	done;
++};
++
++static u32 ftspi020_divider(struct ftspi020 *priv, unsigned int speed_hz)
++{
++	if (speed_hz >= priv->clk_rate / 2)
++		return FIELD_PREP(FTSPI020_CTRL_DIV, FTSPI020_CTRL_DIV2);
++	if (speed_hz >= priv->clk_rate / 4)
++		return FIELD_PREP(FTSPI020_CTRL_DIV, FTSPI020_CTRL_DIV4);
++	if (speed_hz >= priv->clk_rate / 6)
++		return FIELD_PREP(FTSPI020_CTRL_DIV, FTSPI020_CTRL_DIV6);
++	return FIELD_PREP(FTSPI020_CTRL_DIV, FTSPI020_CTRL_DIV8);
++}
++
++static void ftspi020_reset(struct ftspi020 *priv)
++{
++	writel(FTSPI020_CTRL_ABORT, priv->base + FTSPI020_REG_CTRL);
++	udelay(1);
++	writel(0, priv->base + FTSPI020_REG_CTRL);
++	writel(FTSPI020_ISR_CMD_COMPLETE, priv->base + FTSPI020_REG_ISR);
++}
++
++static int ftspi020_wait_fifo(struct ftspi020 *priv, u32 mask)
++{
++	u32 val;
++	int ret;
++
++	ret = readl_poll_timeout(priv->base + FTSPI020_REG_STS, val,
++				 val & mask, 0, FTSPI020_FIFO_TIMEOUT_US);
++	if (ret)
++		dev_err(priv->dev, "timeout waiting for FIFO status %#x\n",
++			mask);
++
++	return ret;
++}
++
++/*
++ * The FIFO data port is word wide, but each byte access moves one FIFO
++ * entry.
++ */
++static int ftspi020_write_data(struct ftspi020 *priv, const u8 *buf,
++			       size_t len)
++{
++	while (len) {
++		size_t chunk = min_t(size_t, len, priv->tx_fifo_bytes);
++		int ret;
++
++		ret = ftspi020_wait_fifo(priv, FTSPI020_STS_TX_READY);
++		if (ret)
++			return ret;
++
++		for (size_t i = 0; i < chunk; i++)
++			writeb(buf[i], priv->base + FTSPI020_REG_DATA_PORT);
++
++		buf += chunk;
++		len -= chunk;
++	}
++
++	return 0;
++}
++
++static int ftspi020_read_data(struct ftspi020 *priv, u8 *buf, size_t len)
++{
++	while (len) {
++		size_t chunk = min_t(size_t, len, priv->rx_fifo_bytes);
++		int ret;
++
++		ret = ftspi020_wait_fifo(priv, FTSPI020_STS_RX_READY);
++		if (ret)
++			return ret;
++
++		for (size_t i = 0; i < chunk; i++)
++			buf[i] = readb(priv->base + FTSPI020_REG_DATA_PORT);
++
++		buf += chunk;
++		len -= chunk;
++	}
++
++	return 0;
++}
++
++static irqreturn_t ftspi020_irq(int irq, void *data)
++{
++	struct ftspi020 *priv = data;
++	u32 isr;
++
++	isr = readl(priv->base + FTSPI020_REG_ISR);
++	if (!(isr & FTSPI020_ISR_CMD_COMPLETE))
++		return IRQ_NONE;
++
++	writel(FTSPI020_ISR_CMD_COMPLETE, priv->base + FTSPI020_REG_ISR);
++	complete(&priv->done);
++
++	return IRQ_HANDLED;
++}
++
++static bool ftspi020_supports_op(struct spi_mem *mem,
++				 const struct spi_mem_op *op)
++{
++	u32 mode = mem->spi->mode & SPI_MODE_X_MASK;
++
++	if (mode != SPI_MODE_0 && mode != SPI_MODE_3)
++		return false;
++
++	if (!spi_mem_default_supports_op(mem, op))
++		return false;
++
++	if (op->addr.nbytes > 4)
++		return false;
++
++	if (op->dummy.nbytes * 8 > FTSPI020_MAX_DUMMY_CYCLES)
++		return false;
++
++	return true;
++}
++
++static int ftspi020_exec_op(struct spi_mem *mem, const struct spi_mem_op *op)
++{
++	struct spi_controller *ctlr = mem->spi->controller;
++	struct ftspi020 *priv = spi_controller_get_devdata(ctlr);
++	unsigned int dummy_cycles = op->dummy.nbytes * 8;
++	u32 ctrl, cmd1, cmd3;
++	int ret = 0;
++
++	ctrl = ftspi020_divider(priv, op->max_freq);
++	if ((mem->spi->mode & SPI_MODE_3) == SPI_MODE_3)
++		ctrl |= FTSPI020_CTRL_MODE3;
++	writel(ctrl, priv->base + FTSPI020_REG_CTRL);
++
++	writel(FTSPI020_ISR_CMD_COMPLETE, priv->base + FTSPI020_REG_ISR);
++	reinit_completion(&priv->done);
++
++	cmd1 = FIELD_PREP(FTSPI020_CMD1_OPCODE_LEN, 1) |
++	       FIELD_PREP(FTSPI020_CMD1_DUMMY_CYCLES, dummy_cycles) |
++	       FIELD_PREP(FTSPI020_CMD1_ADDR_LEN, op->addr.nbytes);
++	cmd3 = FIELD_PREP(FTSPI020_CMD3_OPCODE, op->cmd.opcode) |
++	       FIELD_PREP(FTSPI020_CMD3_CE, spi_get_chipselect(mem->spi, 0)) |
++	       FTSPI020_CMD3_CMD_COMPLETE;
++	if (op->data.dir != SPI_MEM_DATA_IN)
++		cmd3 |= FTSPI020_CMD3_WRITE;
++
++	writel(op->addr.val, priv->base + FTSPI020_REG_CMD0);
++	writel(cmd1, priv->base + FTSPI020_REG_CMD1);
++	writel(op->data.nbytes, priv->base + FTSPI020_REG_CMD2);
++	writel(cmd3, priv->base + FTSPI020_REG_CMD3);
++
++	if (op->data.nbytes) {
++		if (op->data.dir == SPI_MEM_DATA_OUT)
++			ret = ftspi020_write_data(priv, op->data.buf.out,
++						  op->data.nbytes);
++		else
++			ret = ftspi020_read_data(priv, op->data.buf.in,
++						 op->data.nbytes);
++		if (ret)
++			goto abort;
++	}
++
++	if (!wait_for_completion_timeout(&priv->done,
++					 usecs_to_jiffies(FTSPI020_CMD_TIMEOUT_US))) {
++		dev_err(priv->dev, "command %#x timed out\n", op->cmd.opcode);
++		ret = -ETIMEDOUT;
++		goto abort;
++	}
++
++	return 0;
++
++abort:
++	ftspi020_reset(priv);
++	return ret;
++}
++
++static const struct spi_controller_mem_caps ftspi020_mem_caps = {
++	.per_op_freq = true,
++};
++
++static const struct spi_controller_mem_ops ftspi020_mem_ops = {
++	.supports_op = ftspi020_supports_op,
++	.exec_op = ftspi020_exec_op,
++};
++
++static int ftspi020_probe(struct platform_device *pdev)
++{
++	struct spi_controller *ctlr;
++	struct ftspi020 *priv;
++	u32 feature;
++	int irq, ret;
++
++	ctlr = devm_spi_alloc_host(&pdev->dev, sizeof(*priv));
++	if (!ctlr)
++		return -ENOMEM;
++
++	priv = spi_controller_get_devdata(ctlr);
++	priv->dev = &pdev->dev;
++
++	priv->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(priv->base))
++		return PTR_ERR(priv->base);
++
++	priv->clk = devm_clk_get_enabled(&pdev->dev, NULL);
++	if (IS_ERR(priv->clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(priv->clk),
++				     "failed to get SPI clock\n");
++
++	priv->clk_rate = clk_get_rate(priv->clk);
++	if (!priv->clk_rate)
++		return -EINVAL;
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	init_completion(&priv->done);
++	ftspi020_reset(priv);
++	ret = devm_request_irq(&pdev->dev, irq, ftspi020_irq, 0,
++			       dev_name(&pdev->dev), priv);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to request IRQ\n");
++
++	writel(FTSPI020_ICR_INT, priv->base + FTSPI020_REG_ICR);
++
++	feature = readl(priv->base + FTSPI020_REG_FEATURE);
++	/* The RX depth is in words; the TX depth is used as bytes (untested). */
++	priv->tx_fifo_bytes =
++		FIELD_GET(FTSPI020_FEATURE_TX_FIFO_DEPTH, feature);
++	priv->rx_fifo_bytes =
++		FIELD_GET(FTSPI020_FEATURE_RX_FIFO_DEPTH, feature) * 4;
++	if (!priv->tx_fifo_bytes || !priv->rx_fifo_bytes)
++		return dev_err_probe(&pdev->dev, -EINVAL,
++				     "invalid FIFO depths in feature register %#x\n",
++				     feature);
++
++	dev_dbg(&pdev->dev,
++		"revision %#x, feature %#x, TX FIFO %u bytes, RX FIFO %u bytes\n",
++		readl(priv->base + FTSPI020_REG_REVISION), feature,
++		priv->tx_fifo_bytes, priv->rx_fifo_bytes);
++
++	ctlr->mem_ops = &ftspi020_mem_ops;
++	ctlr->mem_caps = &ftspi020_mem_caps;
++	ctlr->mode_bits = SPI_MODE_0 | SPI_MODE_3;
++	ctlr->bits_per_word_mask = SPI_BPW_MASK(8);
++	ctlr->num_chipselect = 4;
++	ctlr->min_speed_hz = priv->clk_rate / 8;
++	ctlr->max_speed_hz = priv->clk_rate / 2;
++
++	ret = devm_spi_register_controller(&pdev->dev, ctlr);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to register SPI controller\n");
++
++	return 0;
++}
++
++static const struct of_device_id ftspi020_of_match[] = {
++	{ .compatible = "faraday,ftspi020" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ftspi020_of_match);
++
++static struct platform_driver ftspi020_driver = {
++	.driver = {
++		.name = "ftspi020",
++		.of_match_table = ftspi020_of_match,
++	},
++	.probe = ftspi020_probe,
++};
++module_platform_driver(ftspi020_driver);
++
++MODULE_DESCRIPTION("Faraday FTSPI020 SPI flash controller driver");
++MODULE_AUTHOR("Wadim Mueller <wafgo01@gmail.com>");
++MODULE_LICENSE("GPL");

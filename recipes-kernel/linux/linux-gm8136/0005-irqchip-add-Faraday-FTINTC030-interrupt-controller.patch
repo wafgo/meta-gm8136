@@ -1,0 +1,336 @@
+From bdeef39dd0e5f9388ca2d3c5462fb63c92599b46 Mon Sep 17 00:00:00 2001
+From: Wadim Mueller <wafgo01@gmail.com>
+Date: Wed, 16 Dec 2026 21:56:17 +0100
+Subject: [PATCH 05/42] irqchip: add Faraday FTINTC030 interrupt controller
+
+The FTINTC030 has four groups of 32 sources with per-group status,
+enable, edge clear, trigger mode and polarity registers and per-CPU
+target registers.  This does not fit the single-group FTINTC010, so a
+separate driver is used.  The register window has a hole at 0x40, so
+groups 2 and 3 live at 0x60 and 0x80.
+
+The target register occasionally drops a write, so it is written until
+it reads back.  The handler reads the masked status, so edge interrupts
+are only cleared when acknowledged and pending bits are not lost on
+unmask.
+
+Tested on a TriVision camera: timer, UART, SPI, MMC and USB interrupts
+fire.
+
+Upstream-Status: Pending
+Signed-off-by: Wadim Mueller <wafgo01@gmail.com>
+---
+ drivers/irqchip/Kconfig         |   5 +
+ drivers/irqchip/Makefile        |   1 +
+ drivers/irqchip/irq-ftintc030.c | 274 ++++++++++++++++++++++++++++++++
+ 3 files changed, 280 insertions(+)
+ create mode 100644 drivers/irqchip/irq-ftintc030.c
+
+diff --git a/drivers/irqchip/Kconfig b/drivers/irqchip/Kconfig
+index ca915fca0..a5bc488e5 100644
+--- a/drivers/irqchip/Kconfig
++++ b/drivers/irqchip/Kconfig
+@@ -207,6 +207,11 @@ config FARADAY_FTINTC010
+ 	select IRQ_DOMAIN
+ 	select SPARSE_IRQ
+ 
++config FARADAY_FTINTC030
++	bool
++	select IRQ_DOMAIN
++	select SPARSE_IRQ
++
+ config HISILICON_IRQ_MBIGEN
+ 	bool
+ 	select ARM_GIC_V3
+diff --git a/drivers/irqchip/Makefile b/drivers/irqchip/Makefile
+index 16a5fd126..62cc73b4a 100644
+--- a/drivers/irqchip/Makefile
++++ b/drivers/irqchip/Makefile
+@@ -12,6 +12,7 @@ obj-$(CONFIG_DAVINCI_CP_INTC)		+= irq-davinci-cp-intc.o
+ obj-$(CONFIG_EXYNOS_IRQ_COMBINER)	+= exynos-combiner.o
+ obj-$(CONFIG_ECONET_EN751221_INTC)	+= irq-econet-en751221.o
+ obj-$(CONFIG_FARADAY_FTINTC010)		+= irq-ftintc010.o
++obj-$(CONFIG_FARADAY_FTINTC030)		+= irq-ftintc030.o
+ obj-$(CONFIG_ARCH_HIP04)		+= irq-hip04.o
+ obj-$(CONFIG_ARCH_LPC32XX)		+= irq-lpc32xx.o
+ obj-$(CONFIG_ARCH_MMP)			+= irq-mmp.o
+diff --git a/drivers/irqchip/irq-ftintc030.c b/drivers/irqchip/irq-ftintc030.c
+new file mode 100644
+index 000000000..5a2ddc95c
+--- /dev/null
++++ b/drivers/irqchip/irq-ftintc030.c
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Faraday FTINTC030 interrupt controller.
++ *
++ * Four groups of 32 sources, each with its own status and control registers
++ * plus a CPU target register.  The register window has a hole at 0x40, so
++ * group 2 and 3 live at 0x60/0x80.
++ */
++
++#include <linux/bitops.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/irqchip.h>
++#include <linux/irqdomain.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/slab.h>
++
++#include <asm/exception.h>
++
++#define FTINTC030_NUM_GROUPS	4
++#define FTINTC030_IRQS_PER_GRP	32
++#define FTINTC030_NUM_IRQS	(FTINTC030_NUM_GROUPS * FTINTC030_IRQS_PER_GRP)
++
++/* Per-group register offsets */
++#define FTINTC030_ENABLE	0x04	/* source enable */
++#define FTINTC030_CLEAR		0x08	/* edge status clear */
++#define FTINTC030_MODE		0x0c	/* 1 = edge triggered */
++#define FTINTC030_LEVEL		0x10	/* 1 = active low / falling edge */
++#define FTINTC030_STATUS	0x14	/* pending & enabled */
++
++/* CPU0 IRQ target registers, one bit per source of the corresponding group */
++#define FTINTC030_CPU0_IRQ	0x45c
++
++struct ftintc030_data {
++	void __iomem *base;
++	struct irq_domain *domain;
++	raw_spinlock_t lock;
++};
++
++static struct ftintc030_data *ftintc030_data;
++
++static unsigned int ftintc030_group_off(unsigned int grp)
++{
++	if (grp < 2)
++		return grp * 0x20;
++	return (grp + 1) * 0x20;
++}
++
++static void __iomem *ftintc030_target(struct ftintc030_data *data,
++				      unsigned int grp)
++{
++	return data->base + FTINTC030_CPU0_IRQ + 4 * grp;
++}
++
++/*
++ * The target register occasionally drops a write, so retry until it reads
++ * back the value we wrote.
++ */
++static void ftintc030_update_target(struct ftintc030_data *data,
++				    unsigned int grp, u32 val)
++{
++	void __iomem *reg = ftintc030_target(data, grp);
++	unsigned int i;
++
++	writel(val, reg);
++	for (i = 0; i < 10; i++) {
++		if (readl(reg) == val)
++			return;
++		writel(val, reg);
++	}
++	pr_warn_once("target register write did not stick\n");
++}
++
++static void ftintc030_mask(struct irq_data *d)
++{
++	struct ftintc030_data *data = irq_data_get_irq_chip_data(d);
++	unsigned int grp = d->hwirq / FTINTC030_IRQS_PER_GRP;
++	u32 bit = BIT(d->hwirq % FTINTC030_IRQS_PER_GRP);
++	unsigned long flags;
++	u32 val;
++
++	raw_spin_lock_irqsave(&data->lock, flags);
++	val = readl(ftintc030_target(data, grp));
++	ftintc030_update_target(data, grp, val & ~bit);
++	raw_spin_unlock_irqrestore(&data->lock, flags);
++}
++
++static void ftintc030_unmask(struct irq_data *d)
++{
++	struct ftintc030_data *data = irq_data_get_irq_chip_data(d);
++	unsigned int grp = d->hwirq / FTINTC030_IRQS_PER_GRP;
++	u32 bit = BIT(d->hwirq % FTINTC030_IRQS_PER_GRP);
++	void __iomem *g = data->base + ftintc030_group_off(grp);
++	unsigned long flags;
++	u32 val;
++
++	raw_spin_lock_irqsave(&data->lock, flags);
++	val = readl(g + FTINTC030_ENABLE);
++	writel(val | bit, g + FTINTC030_ENABLE);
++	val = readl(ftintc030_target(data, grp));
++	ftintc030_update_target(data, grp, val | bit);
++	raw_spin_unlock_irqrestore(&data->lock, flags);
++}
++
++static void ftintc030_ack(struct irq_data *d)
++{
++	struct ftintc030_data *data = irq_data_get_irq_chip_data(d);
++	unsigned int grp = d->hwirq / FTINTC030_IRQS_PER_GRP;
++	u32 bit = BIT(d->hwirq % FTINTC030_IRQS_PER_GRP);
++	void __iomem *g = data->base + ftintc030_group_off(grp);
++
++	writel(bit, g + FTINTC030_CLEAR);
++}
++
++static int ftintc030_set_type(struct irq_data *d, unsigned int type)
++{
++	struct ftintc030_data *data = irq_data_get_irq_chip_data(d);
++	unsigned int grp = d->hwirq / FTINTC030_IRQS_PER_GRP;
++	u32 bit = BIT(d->hwirq % FTINTC030_IRQS_PER_GRP);
++	void __iomem *g = data->base + ftintc030_group_off(grp);
++	void __iomem *mode_reg = g + FTINTC030_MODE;
++	void __iomem *level_reg = g + FTINTC030_LEVEL;
++	unsigned long flags;
++	bool edge, low;
++	u32 val;
++
++	switch (type & IRQ_TYPE_SENSE_MASK) {
++	case IRQ_TYPE_EDGE_FALLING:
++		edge = true;
++		low = true;
++		break;
++	case IRQ_TYPE_EDGE_RISING:
++		edge = true;
++		low = false;
++		break;
++	case IRQ_TYPE_LEVEL_LOW:
++		edge = false;
++		low = true;
++		break;
++	case IRQ_TYPE_LEVEL_HIGH:
++		edge = false;
++		low = false;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (edge)
++		irq_set_handler_locked(d, handle_edge_irq);
++	else
++		irq_set_handler_locked(d, handle_level_irq);
++
++	raw_spin_lock_irqsave(&data->lock, flags);
++	val = readl(mode_reg);
++	if (edge)
++		val |= bit;
++	else
++		val &= ~bit;
++	writel(val, mode_reg);
++
++	val = readl(level_reg);
++	if (low)
++		val |= bit;
++	else
++		val &= ~bit;
++	writel(val, level_reg);
++	raw_spin_unlock_irqrestore(&data->lock, flags);
++
++	return 0;
++}
++
++static void __exception_irq_entry ftintc030_handle_irq(struct pt_regs *regs)
++{
++	struct ftintc030_data *data = ftintc030_data;
++	unsigned int grp;
++
++	for (grp = 0; grp < FTINTC030_NUM_GROUPS; grp++) {
++		void __iomem *g = data->base + ftintc030_group_off(grp);
++		u32 status;
++
++		status = readl(g + FTINTC030_STATUS);
++		status &= readl(ftintc030_target(data, grp));
++		while (status) {
++			unsigned int hwirq = grp * FTINTC030_IRQS_PER_GRP +
++					     __ffs(status);
++
++			generic_handle_domain_irq(data->domain, hwirq);
++			status &= status - 1;
++		}
++	}
++}
++
++static const struct irq_chip ftintc030_chip = {
++	.name		= "FTINTC030",
++	.irq_mask	= ftintc030_mask,
++	.irq_unmask	= ftintc030_unmask,
++	.irq_ack	= ftintc030_ack,
++	.irq_set_type	= ftintc030_set_type,
++	.flags		= IRQCHIP_SKIP_SET_WAKE,
++};
++
++static int ftintc030_map(struct irq_domain *d, unsigned int irq,
++			 irq_hw_number_t hwirq)
++{
++	struct ftintc030_data *data = d->host_data;
++
++	irq_set_chip_and_handler(irq, &ftintc030_chip, handle_level_irq);
++	irq_set_chip_data(irq, data);
++
++	return 0;
++}
++
++static const struct irq_domain_ops ftintc030_domain_ops = {
++	.map	= ftintc030_map,
++	.xlate	= irq_domain_xlate_twocell,
++};
++
++static int __init ftintc030_of_init(struct device_node *node,
++				    struct device_node *parent)
++{
++	struct ftintc030_data *data;
++	unsigned int grp;
++	int ret;
++
++	if (parent)
++		return -EINVAL;
++
++	data = kzalloc_obj(*data);
++	if (!data)
++		return -ENOMEM;
++
++	data->base = of_iomap(node, 0);
++	if (!data->base) {
++		kfree(data);
++		return -ENXIO;
++	}
++
++	raw_spin_lock_init(&data->lock);
++
++	for (grp = 0; grp < FTINTC030_NUM_GROUPS; grp++) {
++		void __iomem *g = data->base + ftintc030_group_off(grp);
++
++		writel(0, g + FTINTC030_ENABLE);
++		/* Level, active high: matches the flow handler set in map(). */
++		writel(0, g + FTINTC030_MODE);
++		writel(0, g + FTINTC030_LEVEL);
++		writel(~0, g + FTINTC030_CLEAR);
++		ftintc030_update_target(data, grp, 0);
++	}
++
++	data->domain = irq_domain_create_linear(of_fwnode_handle(node),
++						FTINTC030_NUM_IRQS,
++						&ftintc030_domain_ops, data);
++	if (!data->domain) {
++		iounmap(data->base);
++		kfree(data);
++		return -ENOMEM;
++	}
++
++	ftintc030_data = data;
++	ret = set_handle_irq(ftintc030_handle_irq);
++	if (ret) {
++		irq_domain_remove(data->domain);
++		iounmap(data->base);
++		kfree(data);
++		return ret;
++	}
++
++	return 0;
++}
++
++IRQCHIP_DECLARE(ftintc030, "faraday,ftintc030", ftintc030_of_init);
