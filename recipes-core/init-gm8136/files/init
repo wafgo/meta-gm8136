@@ -86,7 +86,7 @@ if [ -x /usr/sbin/dropbear ]; then
 			HOSTKEY=/mnt/sd/.dropbear_ed25519_host_key
 		fi
 		[ -f "$HOSTKEY" ] || dropbearkey -t ed25519 -f "$HOSTKEY" >/tmp/dropbear.log 2>&1
-		if [ -f /root/.ssh/authorized_keys ]; then
+		if [ -f /home/root/.ssh/authorized_keys ]; then
 			exec dropbear -F -E -r "$HOSTKEY" -s -p 22 >>/tmp/dropbear.log 2>&1
 		else
 			exec dropbear -F -E -r "$HOSTKEY" -B -p 22 >>/tmp/dropbear.log 2>&1
